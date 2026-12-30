@@ -1,0 +1,10 @@
+pub mod components;
+pub mod diagnostics_ui;
+pub mod dialogs;
+pub mod history;
+pub mod overview;
+pub mod receive;
+pub mod send;
+pub mod settings;
+pub mod sidebar;
+pub mod theme;

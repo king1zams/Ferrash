@@ -1,0 +1,309 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ferrash</string>
+
+    <!-- Navigasi -->
+    <string name="nav_home">Beranda</string>
+    <string name="nav_send">Kirim</string>
+    <string name="nav_receive">Terima</string>
+    <string name="nav_activity">Aktivitas</string>
+    <string name="nav_history">Riwayat</string>
+    <string name="nav_settings">Pengaturan</string>
+    <string name="cd_back">Kembali</string>
+    <string name="cd_dismiss_notice">Tutup notifikasi</string>
+
+    <!-- Label Umum & Tombol -->
+    <string name="btn_cancel">Batalkan</string>
+    <string name="btn_save">Simpan</string>
+    <string name="btn_clear">Hapus</string>
+    <string name="btn_accept">Terima</string>
+    <string name="btn_decline">Tolak</string>
+    <string name="btn_connect">Sambungkan</string>
+    <string name="btn_connect_manually">Sambungkan manual</string>
+    <string name="btn_refresh">Cari ulang</string>
+    <string name="btn_pause">Jeda</string>
+    <string name="btn_resume">Lanjutkan</string>
+    <string name="btn_resume_transfer">Lanjutkan</string>
+    <string name="btn_retry_from_beginning">Ulangi dari awal</string>
+    <string name="btn_choose_files">Pilih file</string>
+    <string name="btn_choose_folder">Pilih folder</string>
+    <string name="btn_send_files">Kirim file</string>
+    <string name="btn_send_files_count">Kirim %1$d file • %2$s</string>
+    <string name="btn_edit">Ubah</string>
+    <string name="btn_choose">Pilih</string>
+    <string name="btn_reset">Atur ulang</string>
+    <string name="btn_remove">Hapus</string>
+    <string name="btn_trust">Percayai</string>
+    <string name="btn_details">Detail</string>
+    <string name="btn_view_all">Lihat semua (%1$d)</string>
+    <string name="cd_remove_all_files">Hapus semua file</string>
+    <string name="cd_remove_file">Hapus %1$s</string>
+    <string name="cd_send_to_device">Kirim ke %1$s</string>
+    <string name="cd_cancel_transfer">Batalkan pengiriman</string>
+    <string name="cd_pause_transfer">Jeda pengiriman</string>
+    <string name="cd_clear_history">Hapus riwayat</string>
+
+    <!-- Enum Labels -->
+    <string name="device_type_windows">Windows</string>
+    <string name="device_type_android">Android</string>
+    <string name="device_type_other">Perangkat lain</string>
+
+    <string name="conn_status_discovered">Tersedia</string>
+    <string name="conn_status_connecting">Menghubungkan</string>
+    <string name="conn_status_connected">Terhubung</string>
+    <string name="conn_status_disconnected">Terputus</string>
+
+    <string name="transfer_status_waiting">Menunggu persetujuan</string>
+    <string name="transfer_status_preparing_send">Siap mengirim</string>
+    <string name="transfer_status_preparing_receive">Menyiapkan</string>
+    <string name="transfer_status_sending">Mengirim file</string>
+    <string name="transfer_status_receiving">Menerima file</string>
+    <string name="transfer_status_paused">Dijeda</string>
+    <string name="transfer_status_interrupted">Transfer terputus</string>
+    <string name="transfer_status_resuming">Melanjutkan transfer</string>
+    <string name="transfer_status_verifying">Memeriksa file</string>
+    <string name="transfer_status_completed">Selesai</string>
+    <string name="transfer_status_failed">Gagal</string>
+    <string name="transfer_status_cancelled">Dibatalkan</string>
+
+    <string name="direction_sent">Terkirim</string>
+    <string name="direction_received">Diterima</string>
+    <string name="peer_to">Ke %1$s</string>
+    <string name="peer_from">Dari %1$s</string>
+    <string name="file_index_of">File %1$d dari %2$d</string>
+    <string name="eta_remaining">Sisa %1$s</string>
+
+    <string name="filter_all">Semua</string>
+    <string name="filter_sent">Terkirim</string>
+    <string name="filter_received">Diterima</string>
+    <string name="filter_failed">Gagal</string>
+
+    <string name="theme_dark">Gelap</string>
+    <string name="theme_light">Terang</string>
+    <string name="theme_system">Ikuti sistem</string>
+
+    <string name="conflict_rename_label">Simpan keduanya</string>
+    <string name="conflict_rename_desc">Simpan file baru dengan akhiran angka tanpa menimpa file lama.</string>
+    <string name="conflict_replace_label">Ganti file lama</string>
+    <string name="conflict_replace_desc">Timpa file lama hanya setelah Anda menyetujui.</string>
+    <string name="conflict_cancel_label">Batalkan</string>
+    <string name="conflict_cancel_desc">Batalkan penerimaan jika nama file sudah ada.</string>
+
+    <!-- Beranda -->
+    <string name="home_this_device">PERANGKAT INI</string>
+    <string name="home_status_ready">Siap menerima</string>
+    <string name="home_status_paused">Dijeda</string>
+    <string name="home_status_issue">Koneksi bermasalah</string>
+    <string name="home_code_badge">Kode %1$s</string>
+    <string name="home_nearby_devices">Perangkat sekitar</string>
+    <string name="home_no_devices_title">Belum ada perangkat</string>
+    <string name="home_no_devices_desc">Buka Ferrash di perangkat lain pada Wi-Fi yang sama, atau sambungkan manual.</string>
+    <string name="home_active_transfers">Sedang berlangsung</string>
+    <string name="home_recent_activity">Aktivitas terbaru</string>
+    <string name="home_no_history">Belum ada riwayat pada sesi ini.</string>
+    <string name="badge_trusted">Tepercaya</string>
+
+    <!-- Kirim -->
+    <string name="send_step_files">1. Pilih file</string>
+    <string name="send_step_files_empty">Pilih satu atau beberapa file dari perangkat ini</string>
+    <string name="send_files_summary">%1$d file • %2$s</string>
+    <string name="send_no_files_title">Belum ada file dipilih</string>
+    <string name="send_no_files_desc">Pilih satu atau beberapa file dari perangkat ini untuk dikirim.</string>
+    <string name="send_step_target">2. Perangkat tujuan</string>
+    <string name="send_target_selected">Tujuan: %1$s</string>
+    <string name="send_target_prompt">Pilih perangkat tujuan di Wi-Fi yang sama</string>
+    <string name="send_no_target_title">Belum ada perangkat</string>
+    <string name="send_no_target_desc">Buka Ferrash di perangkat tujuan pada Wi-Fi yang sama, atau sambungkan manual.</string>
+    <string name="send_step_review">3. Siap dikirim</string>
+    <string name="send_review_ready">Siap mengirim %1$d file (%2$s) ke %3$s.</string>
+    <string name="send_review_prompt">Pilih minimal satu file dan satu perangkat tujuan untuk mulai mengirim.</string>
+
+    <!-- Terima -->
+    <string name="receive_status_ready">Siap menerima</string>
+    <string name="receive_status_paused">Penerimaan dijeda</string>
+    <string name="receive_folder_label">Folder simpan: %1$s</string>
+    <string name="receive_incoming_title">Permintaan masuk</string>
+    <string name="receive_incoming_sub">File baru disimpan setelah Anda menekan Terima.</string>
+    <string name="receive_incoming_sub_auto">File dari perangkat tepercaya diterima otomatis; perangkat lain tetap butuh persetujuan.</string>
+    <string name="receive_empty_title">Menunggu file masuk</string>
+    <string name="receive_empty_desc">Saat perangkat lain mengirim file ke perangkat ini, detail file akan muncul di sini.</string>
+    <string name="receive_code_label">Kode verifikasi: %1$s</string>
+    <string name="receive_files_total">%1$d file • Total %2$s</string>
+    <string name="receive_conflict_warning">%1$d file dengan nama sama sudah ada: %2$s</string>
+    <string name="receive_trust_checkbox">Percayai perangkat ini</string>
+    <string name="receive_trust_hint">Perangkat ini akan ditambahkan ke daftar Perangkat tepercaya.</string>
+
+    <!-- Aktivitas -->
+    <string name="activity_title">Sedang berlangsung</string>
+    <string name="activity_empty_sub">Tidak ada pengiriman yang sedang berjalan.</string>
+    <string name="activity_running_sub">%1$d pengiriman berlangsung</string>
+    <string name="activity_empty_title">Belum ada aktivitas</string>
+    <string name="activity_empty_desc">Kirim file ke perangkat lain atau terima file masuk untuk memantau progresnya di sini.</string>
+
+    <!-- Riwayat -->
+    <string name="history_title">Riwayat</string>
+    <string name="history_count">%1$d catatan</string>
+    <string name="history_search_hint">Cari file atau perangkat</string>
+    <string name="history_empty_title">Belum ada riwayat</string>
+    <string name="history_empty_desc">Riwayat file yang dikirim dan diterima akan muncul di sini.</string>
+    <string name="history_no_match_title">Tidak ditemukan</string>
+    <string name="history_no_match_desc">Coba ubah filter atau kata kunci pencarian.</string>
+    <string name="dialog_clear_history_title">Hapus semua riwayat?</string>
+    <string name="dialog_clear_history_msg">Daftar riwayat di aplikasi akan dihapus. File yang tersimpan di perangkat Anda tidak ikut terhapus.</string>
+
+    <!-- Pengaturan -->
+    <string name="settings_general">Umum</string>
+    <string name="settings_device_name">Nama perangkat</string>
+    <string name="settings_verification_code">Kode verifikasi</string>
+    <string name="settings_language">Bahasa</string>
+    <string name="settings_language_desc">Ganti bahasa aplikasi secara langsung.</string>
+    <string name="settings_auto_accept">Penerimaan Otomatis</string>
+    <string name="settings_auto_accept_toggle">Terima otomatis dari perangkat tepercaya</string>
+    <string name="settings_auto_accept_desc">Terima file langsung tanpa konfirmasi dari perangkat tepercaya. Perangkat baru tetap meminta persetujuan.</string>
+    <string name="settings_trusted_devices">Perangkat tepercaya</string>
+    <string name="settings_trusted_empty">Belum ada perangkat tepercaya. Centang \"Percayai perangkat ini\" saat menerima file, atau tambahkan perangkat terhubung di bawah.</string>
+    <string name="settings_trust_available">Perangkat terhubung yang dapat dipercaya</string>
+    <string name="settings_appearance">Tampilan</string>
+    <string name="settings_appearance_sub">Pilih tema gelap, terang, atau ikuti sistem</string>
+    <string name="settings_theme">Tema</string>
+    <string name="settings_network">Jaringan Wi-Fi</string>
+    <string name="settings_auto_discover">Cari perangkat otomatis</string>
+    <string name="settings_auto_discover_desc">Temukan perangkat Ferrash lain di jaringan Wi-Fi yang sama.</string>
+    <string name="settings_ready_receive">Siap menerima file</string>
+    <string name="settings_ready_receive_desc">Izinkan perangkat lain mengirim file. Anda tetap diminta menyetujui setiap file.</string>
+    <string name="settings_port">Port koneksi</string>
+    <string name="settings_port_status_active">%1$d • Aktif</string>
+    <string name="settings_port_status_inactive">%1$d • Tidak aktif</string>
+    <string name="settings_storage">Penyimpanan &amp; pengiriman</string>
+    <string name="settings_save_folder">Folder simpan</string>
+    <string name="settings_reset_folder">Gunakan folder bawaan</string>
+    <string name="settings_reset_folder_desc">Simpan file ke Downloads/Ferrash</string>
+    <string name="settings_duplicate_title">Jika nama file sudah ada</string>
+    <string name="settings_about">Tentang</string>
+    <string name="settings_version">Versi %1$s</string>
+    <string name="settings_about_title">Kirim file lokal</string>
+    <string name="settings_about_desc">Kirim dan terima file antar perangkat lewat jaringan Wi-Fi tanpa internet.</string>
+
+    <!-- Dialogs -->
+    <string name="dialog_manual_title">Sambungkan manual</string>
+    <string name="dialog_manual_desc">Masukkan alamat IP perangkat tujuan yang terhubung ke jaringan Wi-Fi yang sama.</string>
+    <string name="dialog_manual_ip_label">Alamat IP</string>
+    <string name="dialog_manual_port_label">Port</string>
+    <string name="dialog_rename_title">Ubah nama perangkat</string>
+    <string name="dialog_rename_label">Nama perangkat</string>
+    <string name="dialog_rename_helper">Nama ini akan terlihat oleh perangkat lain di jaringan Wi-Fi yang sama.</string>
+    <string name="dialog_port_title">Ubah port</string>
+    <string name="dialog_port_label">Port (1024–65535)</string>
+    <string name="dialog_port_helper">Biarkan bawaan (%1$d) kecuali perlu disamakan dengan perangkat lain.</string>
+
+    <!-- Status, Notifikasi & Banner -->
+    <string name="detecting_network">Mencari jaringan...</string>
+    <string name="discovery_scanning">Mencari perangkat...</string>
+    <string name="discovery_off">Pencarian otomatis nonaktif.</string>
+    <string name="discovery_paused">Pencarian perangkat dijeda.</string>
+    <string name="discovery_enable_hint">Aktifkan Cari perangkat otomatis di Pengaturan.</string>
+    <string name="connecting_device">Menghubungkan (%1$s)...</string>
+    <string name="connecting_to_ip">Menghubungkan ke %1$s...</string>
+    <string name="manual_device_label">Perangkat (%1$s)</string>
+    <string name="connected_to">Terhubung ke %1$s.</string>
+    <string name="files_ready_to_send">%1$d file siap dikirim.</string>
+    <string name="files_already_selected">File sudah ada di daftar.</string>
+    <string name="files_unreadable">File yang dipilih tidak dapat dibaca.</string>
+    <string name="select_file_first">Pilih file terlebih dahulu.</string>
+    <string name="incoming_offer_banner">%1$s ingin mengirim %2$d file.</string>
+    <string name="auto_accepted_banner">File diterima otomatis dari %1$s: %2$s</string>
+    <string name="auto_accept_enabled_banner">Penerimaan otomatis aktif untuk perangkat tepercaya.</string>
+    <string name="auto_accept_disabled_banner">Penerimaan otomatis dimatikan.</string>
+    <string name="trusted_added_banner">%1$s ditambahkan ke Perangkat tepercaya.</string>
+    <string name="trusted_removed_banner">%1$s dihapus dari Perangkat tepercaya.</string>
+    <string name="transfer_sent_done">File terkirim: %1$s</string>
+    <string name="transfer_received_done">File diterima: %1$s</string>
+    <string name="transfer_cancelling">Membatalkan pengiriman...</string>
+    <string name="transfer_pausing">Menjeda pengiriman...</string>
+    <string name="transfer_rejected">Pengiriman ditolak.</string>
+    <string name="history_cleared">Riwayat dihapus.</string>
+    <string name="device_renamed">Nama perangkat diubah menjadi %1$s.</string>
+    <string name="port_updated">Port diubah ke %1$d.</string>
+    <string name="folder_reset">Folder simpan dikembalikan ke Downloads/Ferrash.</string>
+    <string name="folder_chosen_fallback">Folder pilihan</string>
+    <string name="folder_changed">Folder simpan diatur ke \'%1$s\'.</string>
+    <string name="today_time">Hari ini, %1$s</string>
+    <string name="no_files">Tidak ada file</string>
+    <string name="more_files_summary">%1$s (+%2$d lainnya)</string>
+
+    <!-- Progres Detail -->
+    <string name="progress_preparing_send">Siap mengirim ke %1$s...</string>
+    <string name="progress_preparing_receive">Menyiapkan penerimaan dari %1$s...</string>
+    <string name="progress_waiting_peer">Menunggu %1$s menerima...</string>
+    <string name="progress_sending_single">Mengirim file...</string>
+    <string name="progress_sending_multi">Mengirim file %1$d dari %2$d...</string>
+    <string name="progress_receiving_single">Menerima file...</string>
+    <string name="progress_receiving_multi">Menerima file %1$d dari %2$d...</string>
+    <string name="progress_paused">Transfer dijeda.</string>
+    <string name="progress_interrupted">Transfer terputus. Anda dapat melanjutkannya dari bagian terakhir.</string>
+    <string name="progress_resuming">Melanjutkan transfer...</string>
+    <string name="progress_verifying">Memeriksa file...</string>
+    <string name="progress_done_sent">File terkirim.</string>
+    <string name="progress_done_received">File diterima.</string>
+    <string name="progress_cancelled">Pengiriman dibatalkan.</string>
+    <string name="progress_failed">Pengiriman gagal.</string>
+
+    <!-- Notifikasi Foreground Service -->
+    <string name="notif_channel_name">Pengiriman file</string>
+    <string name="notif_channel_desc">Menampilkan progres pengiriman dan penerimaan file Ferrash</string>
+    <string name="notif_default_title">Pengiriman file</string>
+    <string name="notif_default_detail">Sedang berlangsung</string>
+    <string name="notif_sending_to">Mengirim ke %1$s</string>
+    <string name="notif_receiving_from">Menerima dari %1$s</string>
+    <string name="notif_auto_receiving_from">Menerima otomatis dari %1$s</string>
+    <string name="notif_preparing">Siap mengirim...</string>
+    <string name="notif_sending_file">Mengirim: %1$s</string>
+    <string name="notif_receiving_file">Menerima: %1$s</string>
+    <string name="notif_paused_title">Dijeda: %1$s</string>
+    <string name="notif_interrupted_title">Terputus: %1$s</string>
+
+    <!-- Validasi & Error Ramah Pengguna -->
+    <string name="err_ip_empty">Alamat IP tidak boleh kosong.</string>
+    <string name="err_port_number">Port harus berupa angka.</string>
+    <string name="err_port_range">Masukkan port antara %1$d sampai %2$d.</string>
+    <string name="err_name_empty">Nama perangkat tidak boleh kosong.</string>
+    <string name="err_name_too_long">Nama perangkat maksimal 64 karakter.</string>
+    <string name="err_init_connection">Koneksi bermasalah. Coba buka ulang aplikasi.</string>
+    <string name="err_permission">Akses penyimpanan diperlukan.</string>
+    <string name="err_connection_refused">Tidak dapat terhubung ke perangkat.</string>
+    <string name="err_timeout">Koneksi terlalu lama. Coba lagi.</string>
+    <string name="err_file_not_found">File tidak ditemukan.</string>
+    <string name="err_port_in_use">Port sedang dipakai aplikasi lain. Ubah port di Pengaturan.</string>
+    <string name="err_unreachable">Perangkat tidak terjangkau. Pastikan keduanya di Wi-Fi yang sama.</string>
+    <string name="err_verify_failed">Identitas perangkat tidak dapat diverifikasi. Coba sambungkan ulang.</string>
+    <string name="err_file_corrupt">File tidak lengkap atau rusak. Coba kirim ulang.</string>
+    <string name="err_already_exists">File dengan nama yang sama sudah ada di folder tujuan.</string>
+    <string name="err_receiver_paused">Perangkat tujuan sedang menjeda penerimaan.</string>
+    <string name="err_same_device">Tidak dapat mengirim ke perangkat yang sama.</string>
+    <string name="err_rejected">Pengiriman ditolak oleh penerima.</string>
+    <string name="err_cancelled">Pengiriman dibatalkan.</string>
+    <string name="err_disconnected">Koneksi terputus. Coba lagi.</string>
+    <string name="err_discovery">Pencarian otomatis bermasalah. Coba sambungkan manual.</string>
+    <string name="err_incompatible">Versi Ferrash tidak cocok. Perbarui aplikasi terlebih dahulu.</string>
+    <string name="err_generic">Terjadi kendala. Coba lagi.</string>
+    <string name="trusted_status_badge">Dipercaya</string>
+    <string name="btn_my_pairing_qr">QR Perangkat Ini</string>
+    <string name="btn_pair_via_qr">Pasangkan via QR</string>
+    <string name="btn_verify_and_trust">Verifikasi &amp; Percayai</string>
+    <string name="btn_copy_pairing_code">Salin Kode</string>
+    <string name="btn_done">Selesai</string>
+    <string name="dlg_pairing_confirm_title">Verifikasi &amp; Percayai Perangkat</string>
+    <string name="dlg_pairing_confirm_desc">Pastikan kode verifikasi di bawah cocok dengan yang tampil di perangkat tujuan sebelum mempercayainya.</string>
+    <string name="dlg_pairing_local_code">Kode perangkat ini</string>
+    <string name="dlg_pairing_peer_fp">Kode verifikasi perangkat tujuan</string>
+    <string name="dlg_my_qr_title">QR Pairing Perangkat Ini</string>
+    <string name="dlg_my_qr_desc">Pindai QR atau salin kode pairing untuk memverifikasi fingerprint secara aman di perangkat lain.</string>
+    <string name="dlg_pair_code_title">Pasangkan dengan Kode QR</string>
+    <string name="dlg_pair_code_desc">Tempel kode pairing (ferrash://pair?...) dari perangkat lain. Ferrash akan memverifikasi identitas keamanan secara langsung sebelum mempercayainya.</string>
+    <string name="err_fingerprint_mismatch">Identitas keamanan %1$s tidak cocok dengan perangkat tepercaya. Koneksi ditolak.</string>
+    <string name="err_identity_corrupted">Identitas keamanan perangkat tidak dapat dibaca. File lama dipertahankan dan tidak ditimpa otomatis.</string>
+    <string name="err_pair_code_invalid">Format kode pairing tidak valid.</string>
+    <string name="err_pair_code_no_ip">Kode pairing tidak menyertakan alamat IP perangkat.</string>
+    <string name="err_pair_self">Tidak dapat memasangkan perangkat dengan dirinya sendiri.</string>
+    <string name="btn_diagnostics">Diagnostik</string>
+</resources>

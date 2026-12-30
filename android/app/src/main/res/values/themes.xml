@@ -1,0 +1,9 @@
+<resources>
+    <!-- Menggunakan tema framework Material bawaan Android (API 29+) tanpa perlu
+         dependency View-system XML karena seluruh UI dibangun dengan Jetpack Compose. -->
+    <style name="Theme.Ferrash" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">@android:color/transparent</item>
+        <item name="android:navigationBarColor">@android:color/transparent</item>
+        <item name="android:windowBackground">#12141A</item>
+    </style>
+</resources>

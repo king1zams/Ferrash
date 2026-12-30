@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ferrash_notif_accent">#3D6BD4</color>
+    <color name="ferrash_notif_accent_text">#2C56B8</color>
+    <color name="ferrash_notif_bg_pill_primary">#1F3D6BD4</color>
+    <color name="ferrash_notif_stroke_primary">#4D3D6BD4</color>
+    <color name="ferrash_notif_bg_pill_cancel">#1417191F</color>
+    <color name="ferrash_notif_stroke_cancel">#2617191F</color>
+    <color name="ferrash_notif_text_primary">#17191F</color>
+    <color name="ferrash_notif_text_secondary">#5B6475</color>
+    <color name="ferrash_notif_text_cancel">#B94040</color>
+    <color name="ferrash_notif_track">#2417191F</color>
+    <color name="ferrash_notif_badge_bg">#1A3D6BD4</color>
+</resources>

@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Ferrash communicates exclusively over local Wi-Fi using TLS 1.3; cleartext HTTP is disabled. -->
+    <base-config cleartextTrafficPermitted="false" />
+</network-security-config>

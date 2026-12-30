@@ -1,0 +1,309 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Ferrash</string>
+
+    <!-- Navigation -->
+    <string name="nav_home">Home</string>
+    <string name="nav_send">Send</string>
+    <string name="nav_receive">Receive</string>
+    <string name="nav_activity">Activity</string>
+    <string name="nav_history">History</string>
+    <string name="nav_settings">Settings</string>
+    <string name="cd_back">Back</string>
+    <string name="cd_dismiss_notice">Dismiss notice</string>
+
+    <!-- Common Labels & Buttons -->
+    <string name="btn_cancel">Cancel</string>
+    <string name="btn_save">Save</string>
+    <string name="btn_clear">Clear</string>
+    <string name="btn_accept">Accept</string>
+    <string name="btn_decline">Decline</string>
+    <string name="btn_connect">Connect</string>
+    <string name="btn_connect_manually">Connect manually</string>
+    <string name="btn_refresh">Find devices</string>
+    <string name="btn_pause">Pause</string>
+    <string name="btn_resume">Resume</string>
+    <string name="btn_resume_transfer">Resume</string>
+    <string name="btn_retry_from_beginning">Retry from beginning</string>
+    <string name="btn_choose_files">Choose files</string>
+    <string name="btn_choose_folder">Choose folder</string>
+    <string name="btn_send_files">Send files</string>
+    <string name="btn_send_files_count">Send %1$d files • %2$s</string>
+    <string name="btn_edit">Edit</string>
+    <string name="btn_choose">Choose</string>
+    <string name="btn_reset">Reset</string>
+    <string name="btn_remove">Remove</string>
+    <string name="btn_trust">Trust</string>
+    <string name="btn_details">Details</string>
+    <string name="btn_view_all">View all (%1$d)</string>
+    <string name="cd_remove_all_files">Clear all files</string>
+    <string name="cd_remove_file">Remove %1$s</string>
+    <string name="cd_send_to_device">Send to %1$s</string>
+    <string name="cd_cancel_transfer">Cancel transfer</string>
+    <string name="cd_pause_transfer">Pause transfer</string>
+    <string name="cd_clear_history">Clear history</string>
+
+    <!-- Enum Labels -->
+    <string name="device_type_windows">Windows</string>
+    <string name="device_type_android">Android</string>
+    <string name="device_type_other">Other</string>
+
+    <string name="conn_status_discovered">Available</string>
+    <string name="conn_status_connecting">Connecting</string>
+    <string name="conn_status_connected">Connected</string>
+    <string name="conn_status_disconnected">Disconnected</string>
+
+    <string name="transfer_status_waiting">Waiting for approval</string>
+    <string name="transfer_status_preparing_send">Ready to send</string>
+    <string name="transfer_status_preparing_receive">Preparing</string>
+    <string name="transfer_status_sending">Sending file</string>
+    <string name="transfer_status_receiving">Receiving file</string>
+    <string name="transfer_status_paused">Paused</string>
+    <string name="transfer_status_interrupted">Transfer interrupted</string>
+    <string name="transfer_status_resuming">Resuming transfer</string>
+    <string name="transfer_status_verifying">Checking file</string>
+    <string name="transfer_status_completed">Done</string>
+    <string name="transfer_status_failed">Failed</string>
+    <string name="transfer_status_cancelled">Cancelled</string>
+
+    <string name="direction_sent">Sent</string>
+    <string name="direction_received">Received</string>
+    <string name="peer_to">To %1$s</string>
+    <string name="peer_from">From %1$s</string>
+    <string name="file_index_of">File %1$d of %2$d</string>
+    <string name="eta_remaining">%1$s left</string>
+
+    <string name="filter_all">All</string>
+    <string name="filter_sent">Sent</string>
+    <string name="filter_received">Received</string>
+    <string name="filter_failed">Failed</string>
+
+    <string name="theme_dark">Dark</string>
+    <string name="theme_light">Light</string>
+    <string name="theme_system">System</string>
+
+    <string name="conflict_rename_label">Keep both</string>
+    <string name="conflict_rename_desc">Save the new file with a number suffix without replacing existing files.</string>
+    <string name="conflict_replace_label">Replace existing</string>
+    <string name="conflict_replace_desc">Overwrite the existing file only after you approve.</string>
+    <string name="conflict_cancel_label">Cancel</string>
+    <string name="conflict_cancel_desc">Cancel receiving if a file with the same name exists.</string>
+
+    <!-- Home -->
+    <string name="home_this_device">THIS DEVICE</string>
+    <string name="home_status_ready">Ready to receive</string>
+    <string name="home_status_paused">Paused</string>
+    <string name="home_status_issue">Connection issue</string>
+    <string name="home_code_badge">Code %1$s</string>
+    <string name="home_nearby_devices">Nearby devices</string>
+    <string name="home_no_devices_title">No devices found</string>
+    <string name="home_no_devices_desc">Open Ferrash on another device on the same Wi-Fi, or connect manually.</string>
+    <string name="home_active_transfers">In progress</string>
+    <string name="home_recent_activity">Recent activity</string>
+    <string name="home_no_history">No recent activity in this session.</string>
+    <string name="badge_trusted">Trusted</string>
+
+    <!-- Send -->
+    <string name="send_step_files">1. Choose files</string>
+    <string name="send_step_files_empty">Pick one or more files from this device</string>
+    <string name="send_files_summary">%1$d files • %2$s</string>
+    <string name="send_no_files_title">No files selected</string>
+    <string name="send_no_files_desc">Choose one or more files from this device to send.</string>
+    <string name="send_step_target">2. Send to</string>
+    <string name="send_target_selected">Sending to: %1$s</string>
+    <string name="send_target_prompt">Choose a device on the same Wi-Fi</string>
+    <string name="send_no_target_title">No devices found</string>
+    <string name="send_no_target_desc">Open Ferrash on the other device on the same Wi-Fi, or connect manually.</string>
+    <string name="send_step_review">3. Ready to send</string>
+    <string name="send_review_ready">Ready to send %1$d files (%2$s) to %3$s.</string>
+    <string name="send_review_prompt">Choose at least one file and a device to start sending.</string>
+
+    <!-- Receive -->
+    <string name="receive_status_ready">Ready to receive</string>
+    <string name="receive_status_paused">Receiving paused</string>
+    <string name="receive_folder_label">Save to: %1$s</string>
+    <string name="receive_incoming_title">Incoming requests</string>
+    <string name="receive_incoming_sub">Files are only saved after you tap Accept.</string>
+    <string name="receive_incoming_sub_auto">Files from trusted devices are accepted automatically; new devices still ask first.</string>
+    <string name="receive_empty_title">Waiting for files</string>
+    <string name="receive_empty_desc">When another device sends files to you, details will appear here.</string>
+    <string name="receive_code_label">Verification code: %1$s</string>
+    <string name="receive_files_total">%1$d files • Total %2$s</string>
+    <string name="receive_conflict_warning">%1$d file already exists: %2$s</string>
+    <string name="receive_trust_checkbox">Trust this device</string>
+    <string name="receive_trust_hint">Adds this device to your Trusted devices list.</string>
+
+    <!-- Activity -->
+    <string name="activity_title">In progress</string>
+    <string name="activity_empty_sub">No active transfers right now.</string>
+    <string name="activity_running_sub">%1$d active</string>
+    <string name="activity_empty_title">No active transfers</string>
+    <string name="activity_empty_desc">Send files to another device or accept incoming files to track progress here.</string>
+
+    <!-- History -->
+    <string name="history_title">History</string>
+    <string name="history_count">%1$d items</string>
+    <string name="history_search_hint">Search files or devices</string>
+    <string name="history_empty_title">No history yet</string>
+    <string name="history_empty_desc">Files you send and receive will appear here.</string>
+    <string name="history_no_match_title">No matching items</string>
+    <string name="history_no_match_desc">Try a different filter or search term.</string>
+    <string name="dialog_clear_history_title">Clear all history?</string>
+    <string name="dialog_clear_history_msg">This clears the list in Ferrash. Saved files on your device won\'t be deleted.</string>
+
+    <!-- Settings -->
+    <string name="settings_general">General</string>
+    <string name="settings_device_name">Device name</string>
+    <string name="settings_verification_code">Verification code</string>
+    <string name="settings_language">Language</string>
+    <string name="settings_language_desc">Switch the app language right away.</string>
+    <string name="settings_auto_accept">Auto Accept</string>
+    <string name="settings_auto_accept_toggle">Auto-accept from trusted devices</string>
+    <string name="settings_auto_accept_desc">Save files automatically from devices you trust. New devices always ask first.</string>
+    <string name="settings_trusted_devices">Trusted devices</string>
+    <string name="settings_trusted_empty">No trusted devices yet. Check \"Trust this device\" when accepting a file, or trust a connected device below.</string>
+    <string name="settings_trust_available">Connected devices you can trust</string>
+    <string name="settings_appearance">Appearance</string>
+    <string name="settings_appearance_sub">Choose Dark, Light, or match your phone</string>
+    <string name="settings_theme">Theme</string>
+    <string name="settings_network">Wi-Fi Network</string>
+    <string name="settings_auto_discover">Find devices automatically</string>
+    <string name="settings_auto_discover_desc">Discover nearby Ferrash devices on the same Wi-Fi.</string>
+    <string name="settings_ready_receive">Ready to receive</string>
+    <string name="settings_ready_receive_desc">Allow nearby devices to send you files. You\'ll still be asked to accept.</string>
+    <string name="settings_port">Connection port</string>
+    <string name="settings_port_status_active">%1$d • Active</string>
+    <string name="settings_port_status_inactive">%1$d • Offline</string>
+    <string name="settings_storage">Storage &amp; transfers</string>
+    <string name="settings_save_folder">Save folder</string>
+    <string name="settings_reset_folder">Use default folder</string>
+    <string name="settings_reset_folder_desc">Save files to Downloads/Ferrash</string>
+    <string name="settings_duplicate_title">If a file already exists</string>
+    <string name="settings_about">About</string>
+    <string name="settings_version">Version %1$s</string>
+    <string name="settings_about_title">Local file sharing</string>
+    <string name="settings_about_desc">Send and receive files over Wi-Fi without cloud or internet.</string>
+
+    <!-- Dialogs -->
+    <string name="dialog_manual_title">Connect manually</string>
+    <string name="dialog_manual_desc">Enter the IP address of the device on the same Wi-Fi network.</string>
+    <string name="dialog_manual_ip_label">IP address</string>
+    <string name="dialog_manual_port_label">Port</string>
+    <string name="dialog_rename_title">Rename device</string>
+    <string name="dialog_rename_label">Device name</string>
+    <string name="dialog_rename_helper">This name is shown to nearby devices on the same Wi-Fi.</string>
+    <string name="dialog_port_title">Change port</string>
+    <string name="dialog_port_label">Port (1024–65535)</string>
+    <string name="dialog_port_helper">Keep the default (%1$d) unless another device uses a different port.</string>
+
+    <!-- Status, Notifications & Banners -->
+    <string name="detecting_network">Checking Wi-Fi...</string>
+    <string name="discovery_scanning">Looking for devices...</string>
+    <string name="discovery_off">Auto-discovery is off.</string>
+    <string name="discovery_paused">Discovery paused.</string>
+    <string name="discovery_enable_hint">Turn on Find devices automatically in Settings.</string>
+    <string name="connecting_device">Connecting (%1$s)...</string>
+    <string name="connecting_to_ip">Connecting to %1$s...</string>
+    <string name="manual_device_label">Device (%1$s)</string>
+    <string name="connected_to">Connected to %1$s.</string>
+    <string name="files_ready_to_send">%1$d files ready to send.</string>
+    <string name="files_already_selected">File is already selected.</string>
+    <string name="files_unreadable">Couldn\'t read the selected files.</string>
+    <string name="select_file_first">Choose at least one file first.</string>
+    <string name="incoming_offer_banner">%1$s wants to send %2$d files.</string>
+    <string name="auto_accepted_banner">Auto-accepted from %1$s: %2$s</string>
+    <string name="auto_accept_enabled_banner">Auto accept turned on for trusted devices.</string>
+    <string name="auto_accept_disabled_banner">Auto accept turned off.</string>
+    <string name="trusted_added_banner">%1$s added to Trusted devices.</string>
+    <string name="trusted_removed_banner">%1$s removed from Trusted devices.</string>
+    <string name="transfer_sent_done">File sent: %1$s</string>
+    <string name="transfer_received_done">File received: %1$s</string>
+    <string name="transfer_cancelling">Cancelling transfer...</string>
+    <string name="transfer_pausing">Pausing transfer...</string>
+    <string name="transfer_rejected">Transfer declined.</string>
+    <string name="history_cleared">History cleared.</string>
+    <string name="device_renamed">Device renamed to %1$s.</string>
+    <string name="port_updated">Port changed to %1$d.</string>
+    <string name="folder_reset">Save folder reset to Downloads/Ferrash.</string>
+    <string name="folder_chosen_fallback">Selected folder</string>
+    <string name="folder_changed">Save folder set to \'%1$s\'.</string>
+    <string name="today_time">Today, %1$s</string>
+    <string name="no_files">No files</string>
+    <string name="more_files_summary">%1$s (+%2$d more)</string>
+
+    <!-- Progress Details -->
+    <string name="progress_preparing_send">Preparing to send to %1$s...</string>
+    <string name="progress_preparing_receive">Preparing to receive from %1$s...</string>
+    <string name="progress_waiting_peer">Waiting for %1$s to accept...</string>
+    <string name="progress_sending_single">Sending file...</string>
+    <string name="progress_sending_multi">Sending file %1$d of %2$d...</string>
+    <string name="progress_receiving_single">Receiving file...</string>
+    <string name="progress_receiving_multi">Receiving file %1$d of %2$d...</string>
+    <string name="progress_paused">Transfer paused.</string>
+    <string name="progress_interrupted">Transfer interrupted. You can resume from the last verified offset.</string>
+    <string name="progress_resuming">Resuming transfer...</string>
+    <string name="progress_verifying">Checking file...</string>
+    <string name="progress_done_sent">File sent.</string>
+    <string name="progress_done_received">File received.</string>
+    <string name="progress_cancelled">Transfer cancelled.</string>
+    <string name="progress_failed">Transfer failed.</string>
+
+    <!-- Foreground Service Notifications -->
+    <string name="notif_channel_name">File transfers</string>
+    <string name="notif_channel_desc">Shows progress for active Ferrash file transfers</string>
+    <string name="notif_default_title">File transfer</string>
+    <string name="notif_default_detail">In progress</string>
+    <string name="notif_sending_to">Sending to %1$s</string>
+    <string name="notif_receiving_from">Receiving from %1$s</string>
+    <string name="notif_auto_receiving_from">Auto-accepting from %1$s</string>
+    <string name="notif_preparing">Ready to send...</string>
+    <string name="notif_sending_file">Sending: %1$s</string>
+    <string name="notif_receiving_file">Receiving: %1$s</string>
+    <string name="notif_paused_title">Paused: %1$s</string>
+    <string name="notif_interrupted_title">Interrupted: %1$s</string>
+
+    <!-- Validation & Friendly Errors -->
+    <string name="err_ip_empty">Enter the device\'s IP address.</string>
+    <string name="err_port_number">Port must be a number.</string>
+    <string name="err_port_range">Enter a port between %1$d and %2$d.</string>
+    <string name="err_name_empty">Device name can\'t be empty.</string>
+    <string name="err_name_too_long">Device name must be 64 characters or fewer.</string>
+    <string name="err_init_connection">Connection issue. Try reopening the app.</string>
+    <string name="err_permission">Storage permission is required.</string>
+    <string name="err_connection_refused">Couldn\'t connect to this device.</string>
+    <string name="err_timeout">Connection timed out. Try again.</string>
+    <string name="err_file_not_found">File not found.</string>
+    <string name="err_port_in_use">Port is already in use. Choose another port in Settings.</string>
+    <string name="err_unreachable">Device unreachable. Make sure both are on the same Wi-Fi.</string>
+    <string name="err_verify_failed">Couldn\'t verify this device. Try connecting again.</string>
+    <string name="err_file_corrupt">File is incomplete or damaged. Try sending it again.</string>
+    <string name="err_already_exists">A file with that name already exists.</string>
+    <string name="err_receiver_paused">The other device has paused receiving.</string>
+    <string name="err_same_device">You can\'t connect to this same device.</string>
+    <string name="err_rejected">Transfer was declined.</string>
+    <string name="err_cancelled">Transfer cancelled.</string>
+    <string name="err_disconnected">Connection lost. Try again.</string>
+    <string name="err_discovery">Auto-discovery had an issue. Try connecting manually.</string>
+    <string name="err_incompatible">Ferrash versions don\'t match. Update the app and try again.</string>
+    <string name="err_generic">Something went wrong. Try again.</string>
+    <string name="trusted_status_badge">Trusted</string>
+    <string name="btn_my_pairing_qr">My Pairing QR</string>
+    <string name="btn_pair_via_qr">Pair via QR</string>
+    <string name="btn_verify_and_trust">Verify &amp; Trust</string>
+    <string name="btn_copy_pairing_code">Copy Code</string>
+    <string name="btn_done">Done</string>
+    <string name="dlg_pairing_confirm_title">Verify &amp; Trust Device</string>
+    <string name="dlg_pairing_confirm_desc">Confirm the verification fingerprint below matches the other device before trusting it.</string>
+    <string name="dlg_pairing_local_code">Your device code</string>
+    <string name="dlg_pairing_peer_fp">Peer verification fingerprint</string>
+    <string name="dlg_my_qr_title">My Pairing QR Code</string>
+    <string name="dlg_my_qr_desc">Scan this QR code or copy the pairing code to verify this device\'s fingerprint out-of-band.</string>
+    <string name="dlg_pair_code_title">Pair via QR / Code</string>
+    <string name="dlg_pair_code_desc">Paste a scanned pairing code (ferrash://pair?...) from the other device. Ferrash verifies its security identity live before trusting it.</string>
+    <string name="err_fingerprint_mismatch">Security identity mismatch for trusted device %1$s. Connection rejected.</string>
+    <string name="err_identity_corrupted">Device security identity could not be read. Existing files were preserved and not silently overwritten.</string>
+    <string name="err_pair_code_invalid">Invalid pairing code format.</string>
+    <string name="err_pair_code_no_ip">Pairing code does not include a reachable IP address.</string>
+    <string name="err_pair_self">Cannot pair this device with itself.</string>
+    <string name="btn_diagnostics">Diagnostics</string>
+</resources>

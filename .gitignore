@@ -1,0 +1,55 @@
+# Rust / Cargo
+/target/
+**/*.rs.bk
+*.pdb
+
+# Release distribution outputs
+/dist/
+
+# Android / Gradle / Kotlin
+android/.gradle/
+android/.idea/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+android/.externalNativeBuild/
+android/.cxx/
+**/*.iml
+**/*.apk
+**/*.aab
+**/*.ap_
+**/*.dex
+
+# Signing secrets & keystores (NEVER commit)
+android/keystore.properties
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+identity_cert.der
+identity_key.der
+identity_key.dpapi
+*.p12.enc
+
+# IDE & OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+*.swo
+*~
+*.log
+
+# Visual Studio cache
+.vs/
+
+# Local git backups & benchmark scratch
+*.bundle
+backups/
+*.tmp
