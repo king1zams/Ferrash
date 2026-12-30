@@ -27,8 +27,8 @@ use crate::network::protocol_v2::{
     TransferCompleteAckV2, TransferCompleteV2, TransferDecisionV2, TransferOfferV2, V2FrameBody,
     ALPN_V1, ALPN_V2, CHUNK_SUBHEADER_LEN, DEFAULT_CHUNK_BYTES, FLAG_END_STREAM, FLAG_PRIORITY,
     FRAME_HEADER_LEN, INITIAL_CREDIT_WINDOW, MAX_CHUNK_BYTES, MAX_CREDIT_WINDOW,
-    MAX_MANIFEST_PAGES, MAX_MANIFEST_TOTAL_BYTES, MIN_CHUNK_BYTES, PROTOCOL_V2_MINOR,
-    V2_CAPABILITIES,
+    MAX_MANIFEST_PAGES, MAX_MANIFEST_TOTAL_BYTES, MIN_CHUNK_BYTES, PREFERRED_CHUNK_BYTES,
+    PROTOCOL_V2_MINOR, V2_CAPABILITIES,
 };
 use crate::network::resume::{
     compute_file_prefix_sha256, now_unix_secs, CompositeTransferKey, OutboundResumeStatus,
@@ -3379,7 +3379,7 @@ pub async fn connect_and_handshake_v2_or_v1(
             listen_port: local.listen_port,
             client_nonce: generate_csprng_hex_256(),
             min_chunk_bytes: MIN_CHUNK_BYTES as u32,
-            preferred_chunk_bytes: DEFAULT_CHUNK_BYTES as u32,
+            preferred_chunk_bytes: PREFERRED_CHUNK_BYTES as u32,
             max_chunk_bytes: MAX_CHUNK_BYTES as u32,
             capabilities: V2_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
         };

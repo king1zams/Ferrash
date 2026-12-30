@@ -28,7 +28,7 @@ use crate::network::diagnostics::{
     ConnectionDiagnostic, DiagnosticErrorCode, TechnicalDiagnosticDetails,
 };
 use crate::network::discovery::{DiscoveryEvent, DiscoveryService};
-use crate::network::protocol_v2::{FileEntryV2, DEFAULT_CHUNK_BYTES};
+use crate::network::protocol_v2::{FileEntryV2, PREFERRED_CHUNK_BYTES};
 use crate::network::resume::{
     OutboundResumeStatus, OutboundResumeStore, PersistedOutboundResume, ResumeStore,
 };
@@ -563,7 +563,7 @@ impl NetworkManager {
                 files.clone(),
                 local.clone(),
                 client_tls.clone(),
-                DEFAULT_CHUNK_BYTES as u32,
+                PREFERRED_CHUNK_BYTES as u32,
                 cancel_rx.clone(),
                 transfer_tx.clone(),
                 ctx.clone(),
@@ -725,7 +725,7 @@ impl NetworkManager {
                 file_index,
                 local,
                 client_tls,
-                DEFAULT_CHUNK_BYTES as u32,
+                PREFERRED_CHUNK_BYTES as u32,
                 cancel_rx,
                 transfer_tx,
                 ctx.clone(),

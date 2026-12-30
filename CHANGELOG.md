@@ -2,6 +2,12 @@
 
 All notable changes to Ferrash are documented in this file.
 
+## [2.1.1] — Performance & Idle CPU Fixes
+
+### Fixed
+- **128 KiB Chunk Size Negotiation (Windows & Android)**: Added `PREFERRED_CHUNK_BYTES = 128 * 1024` in both Rust (`src/network/protocol_v2.rs`) and Kotlin (`FerrashProtocolV2.kt`) and updated `preferred_chunk_bytes` across connection, transfer, and resume paths so peers negotiate 128 KiB chunks instead of staying capped at 64 KiB (while remaining backward compatible with 64 KiB peers via `min(client_pref, server_pref)`).
+- **Windows Idle GUI CPU Usage**: Bounded the Overview scanning spinner in `src/app.rs` to a 4-second deadline (`scan_spinner_until`) with a single `ctx.request_repaint_after(...)` wake-up instead of continuously repainting while background mDNS browsing stays active.
+
 ## [2.1.0] — Resume Transfer, Smart Diagnostics & Quiet Precision UI
 
 ### Added

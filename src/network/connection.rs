@@ -12,7 +12,7 @@ use crate::network::protocol::{
     is_compatible_protocol, read_frame, sanitize_device_name, validate_device_id, write_frame,
     ProtocolError, ProtocolMessage, STAGE3_CAPABILITIES,
 };
-use crate::network::protocol_v2::{ALPN_V2, DEFAULT_CHUNK_BYTES};
+use crate::network::protocol_v2::{ALPN_V2, PREFERRED_CHUNK_BYTES};
 use crate::network::receiver::{
     handle_incoming_transfer_with_policy, IncomingOfferPayload,
 };
@@ -230,7 +230,7 @@ pub fn spawn_dual_protocol_listener(
                                 resume_store: r_store,
                                 transfer_event_tx: t_tx,
                                 repaint_ctx: ctx.clone(),
-                                preferred_chunk_bytes: DEFAULT_CHUNK_BYTES as u32,
+                                preferred_chunk_bytes: PREFERRED_CHUNK_BYTES as u32,
                             };
                             if let Some(verified_dev) = handle_incoming_v2_stream(
                                 tls_stream,

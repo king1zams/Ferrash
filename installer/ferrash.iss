@@ -1,5 +1,5 @@
 #define MyAppName "Ferrash"
-#define MyAppVersion "2.1.0"
+#define MyAppVersion "2.1.1"
 #define MyAppPublisher "Ferrash Open Source"
 #define MyAppURL "https://github.com/king1zams/Ferrash"
 #define MyAppExeName "Ferrash.exe"

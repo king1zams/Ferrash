@@ -35,6 +35,7 @@ object ProtocolV2Constants {
 
     const val MIN_CHUNK_BYTES = 64 * 1024
     const val DEFAULT_CHUNK_BYTES = 64 * 1024
+    const val PREFERRED_CHUNK_BYTES = 128 * 1024
     const val MAX_CHUNK_BYTES = 256 * 1024
 
     const val INITIAL_CREDIT_WINDOW = 2 * 1024 * 1024

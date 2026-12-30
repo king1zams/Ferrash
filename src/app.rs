@@ -48,7 +48,7 @@ use crate::ui::theme::{
 };
 use egui::{Align, Context, CornerRadius, Frame, Key, Label, Layout, Margin, RichText, Stroke, Vec2};
 use std::net::IpAddr;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Struct utama yang menyimpan seluruh state aplikasi Ferrash saat berjalan.
 pub struct FileTransferApp {
@@ -63,6 +63,7 @@ pub struct FileTransferApp {
     local_short_code: String,
     listener_active: bool,
     is_scanning: bool,
+    scan_spinner_until: Option<Instant>,
     discovery_raw_status: String,
     network_error_raw: Option<String>,
 
@@ -192,6 +193,7 @@ impl FileTransferApp {
             local_short_code,
             listener_active: false,
             is_scanning: true,
+            scan_spinner_until: Some(Instant::now() + Duration::from_secs(4)),
             discovery_raw_status: initial_discovery_raw,
             network_error_raw: None,
             nearby_devices: Vec::new(),
@@ -374,6 +376,13 @@ impl FileTransferApp {
         }
     }
 
+    fn show_scan_spinner(&self) -> bool {
+        self.is_scanning
+            && self
+                .scan_spinner_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
     fn handle_discovery_event(&mut self, event: DiscoveryEvent) {
         match event {
             DiscoveryEvent::DeviceUpserted(discovered) => {
@@ -400,11 +409,17 @@ impl FileTransferApp {
             }
             DiscoveryEvent::StatusChanged { scanning, message } => {
                 self.is_scanning = scanning;
+                self.scan_spinner_until = if scanning {
+                    Some(Instant::now() + Duration::from_secs(4))
+                } else {
+                    None
+                };
                 self.discovery_raw_status = message;
             }
             DiscoveryEvent::Error(err) => {
                 eprintln!("[Ferrash][Discovery] {err}");
                 self.is_scanning = false;
+                self.scan_spinner_until = None;
                 self.network_error_raw = Some(err);
             }
         }
@@ -1471,6 +1486,15 @@ impl eframe::App for FileTransferApp {
     fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         self.process_network_events();
 
+        if let Some(until) = self.scan_spinner_until {
+            let now = Instant::now();
+            if now < until {
+                ctx.request_repaint_after(until.saturating_duration_since(now));
+            } else {
+                self.scan_spinner_until = None;
+            }
+        }
+
         let lang = self.config.language;
         let s = tr(lang);
 
@@ -1569,7 +1593,7 @@ impl eframe::App for FileTransferApp {
                                     local_short_code: &self.local_short_code,
                                     receive_ready: self.config.receive_ready,
                                     listener_active: self.listener_active,
-                                    is_scanning: self.is_scanning,
+                                    is_scanning: self.show_scan_spinner(),
                                     discovery_status: &discovery_status_text,
                                     network_error: network_error_text.as_deref(),
                                     nearby_devices: &self.nearby_devices,

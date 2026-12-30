@@ -33,9 +33,10 @@ pub const FLAG_ACK_REQUIRED: u8 = 0x02;
 pub const FLAG_PRIORITY: u8 = 0x04;
 pub const FLAGS_RESERVED_MASK: u8 = 0xF8;
 
-/// Chunk size negotiation bounds (64 KiB..=256 KiB, default 64 KiB; NOT forced to 16 KiB multiples).
+/// Chunk size negotiation bounds (64 KiB..=256 KiB, default 64 KiB, preferred 128 KiB; NOT forced to 16 KiB multiples).
 pub const MIN_CHUNK_BYTES: usize = 64 * 1024;
 pub const DEFAULT_CHUNK_BYTES: usize = 64 * 1024;
+pub const PREFERRED_CHUNK_BYTES: usize = 128 * 1024;
 pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
 
 /// Application-level credit flow control bounds.

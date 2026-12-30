@@ -272,7 +272,7 @@ object V2TransferEngine {
                     listenPort = local.listenPort,
                     clientNonce = FerrashTls.generateCsprngHex256(),
                     minChunkBytes = ProtocolV2Constants.MIN_CHUNK_BYTES,
-                    preferredChunkBytes = ProtocolV2Constants.DEFAULT_CHUNK_BYTES,
+                    preferredChunkBytes = ProtocolV2Constants.PREFERRED_CHUNK_BYTES,
                     maxChunkBytes = ProtocolV2Constants.MAX_CHUNK_BYTES
                 )
                 FerrashProtocolV2.writeJsonFrame(
@@ -405,7 +405,7 @@ object V2TransferEngine {
                     clientPref = peerHello.preferredChunkBytes,
                     clientMax = peerHello.maxChunkBytes,
                     serverMin = ProtocolV2Constants.MIN_CHUNK_BYTES,
-                    serverPref = ProtocolV2Constants.DEFAULT_CHUNK_BYTES,
+                    serverPref = ProtocolV2Constants.PREFERRED_CHUNK_BYTES,
                     serverMax = ProtocolV2Constants.MAX_CHUNK_BYTES
                 )
             } catch (e: FerrashProtocolV2Exception) {
@@ -1388,7 +1388,7 @@ object V2TransferEngine {
     suspend fun runV2SendTransfer(
         req: SendTransferRequest,
         cancelHandle: TransferCancelHandle,
-        preferredChunkBytes: Int = ProtocolV2Constants.DEFAULT_CHUNK_BYTES,
+        preferredChunkBytes: Int = ProtocolV2Constants.PREFERRED_CHUNK_BYTES,
         outboundStore: OutboundResumeStore? = null,
         targetDeviceId: String? = null,
         candidateIps: List<String> = listOf(req.targetHost),
@@ -1828,7 +1828,7 @@ object V2TransferEngine {
         local: LocalIdentity,
         clientIdentity: TlsIdentity,
         cancelHandle: TransferCancelHandle,
-        preferredChunkBytes: Int = ProtocolV2Constants.DEFAULT_CHUNK_BYTES,
+        preferredChunkBytes: Int = ProtocolV2Constants.PREFERRED_CHUNK_BYTES,
         outboundStore: OutboundResumeStore? = null,
         alreadyCompletedBytes: Long = 0L,
         onEvent: (TransferEvent) -> Unit
