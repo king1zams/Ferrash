@@ -4,7 +4,8 @@ import com.ferrash.app.domain.DeviceType
 import com.ferrash.app.domain.ProtocolConstants
 import com.ferrash.app.settings.TrustedDevice
 import java.io.ByteArrayOutputStream
-import java.net.InetAddress
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
 import java.util.Locale
 
 /**
@@ -38,13 +39,18 @@ data class PairingPayload(
     companion object {
         const val PAIRING_URI_SCHEME = "ferrash://pair?"
         const val PAIRING_PAYLOAD_VERSION = "1"
+        const val MAX_PAIRING_URI_BYTES = 1024
 
         fun parseUri(raw: String): Result<PairingPayload> {
             val trimmed = raw.trim()
+            if (trimmed.toByteArray(Charsets.UTF_8).size > MAX_PAIRING_URI_BYTES) {
+                return Result.failure(IllegalArgumentException("Pairing code exceeds maximum allowed length."))
+            }
             if (!trimmed.startsWith(PAIRING_URI_SCHEME)) {
                 return Result.failure(IllegalArgumentException("Invalid pairing code format (expected ferrash://pair?...)"))
             }
             val query = trimmed.removePrefix(PAIRING_URI_SCHEME)
+            val seenKeys = HashSet<String>()
             var version: String? = null
             var id: String? = null
             var name: String? = null
@@ -58,6 +64,9 @@ data class PairingPayload(
                 val eq = pair.indexOf('=')
                 if (eq <= 0) return Result.failure(IllegalArgumentException("Malformed pairing parameter."))
                 val key = pair.substring(0, eq)
+                if (!seenKeys.add(key)) {
+                    return Result.failure(IllegalArgumentException("Duplicate pairing parameter '$key'."))
+                }
                 val decoded = percentDecode(pair.substring(eq + 1)).getOrElse {
                     return Result.failure(it)
                 }
@@ -92,14 +101,13 @@ data class PairingPayload(
                 return Result.failure(IllegalArgumentException("Port in pairing code must be between 1024 and 65535."))
             }
             val cleanIp = ip?.trim()?.takeIf { it.isNotEmpty() }
-            if (cleanIp != null) {
-                val isIp = isValidIpLiteral(cleanIp)
-                if (!isIp) {
-                    return Result.failure(IllegalArgumentException("Invalid IP address in pairing code."))
-                }
+            if (cleanIp != null && !isValidIpLiteral(cleanIp)) {
+                return Result.failure(IllegalArgumentException("Invalid IP address in pairing code."))
             }
 
-            val safeName = FerrashProtocol.sanitizeDeviceName(name ?: safeId)
+            val safeName = runCatching { FerrashProtocol.sanitizeDeviceName(name ?: safeId) }.getOrElse {
+                return Result.failure(IllegalArgumentException(it.message ?: "Invalid device name in pairing code."))
+            }
             val deviceType = DeviceType.fromProtocolValue(dtype)
             return Result.success(
                 PairingPayload(
@@ -113,19 +121,65 @@ data class PairingPayload(
             )
         }
 
-        private fun isValidIpLiteral(text: String): Boolean {
+        /** Pure syntactic IPv4/IPv6 literal validator — never triggers DNS resolution (F13). */
+        internal fun isValidIpLiteral(text: String): Boolean {
             val ipv4 = text.split('.')
             if (ipv4.size == 4 && ipv4.all { part ->
-                    part.isNotEmpty() && part.length <= 3 && part.all { it.isDigit() } &&
+                    part.isNotEmpty() && part.length <= 3 && part.all { it in '0'..'9' } &&
+                        !(part.length > 1 && part.startsWith('0')) &&
                         part.toIntOrNull() in 0..255
                 }
             ) {
                 return true
             }
-            if (text.contains(':')) {
-                return runCatching { InetAddress.getByName(text) }.isSuccess
+            return isValidIpv6Literal(text)
+        }
+
+        private fun isValidIpv6Literal(raw: String): Boolean {
+            // Strip optional zone ID (e.g. fe80::1%wlan0) and validate zone token safely.
+            val percentIdx = raw.indexOf('%')
+            val addrPart = if (percentIdx >= 0) {
+                val zone = raw.substring(percentIdx + 1)
+                if (zone.isEmpty() || zone.length > 32 || !zone.all { it.isLetterOrDigit() || it == '_' || it == '-' || it == '.' }) {
+                    return false
+                }
+                raw.substring(0, percentIdx)
+            } else {
+                raw
             }
-            return false
+            if (!addrPart.contains(':') || addrPart.length < 2 || addrPart.length > 45) return false
+            if (addrPart.contains(":::")) return false
+
+            val halves = addrPart.split("::")
+            if (halves.size > 2) return false
+            val hasCompression = halves.size == 2
+
+            val leftGroups = if (halves[0].isEmpty()) emptyList() else halves[0].split(':')
+            val rightGroups = if (hasCompression && halves[1].isNotEmpty()) halves[1].split(':') else emptyList()
+            if (!hasCompression && (addrPart.startsWith(':') || addrPart.endsWith(':'))) return false
+
+            val allGroups = leftGroups + rightGroups
+            var groupCount = 0
+            for ((idx, group) in allGroups.withIndex()) {
+                if (group.isEmpty()) return false
+                // Optional trailing IPv4-mapped suffix (e.g. ::ffff:192.168.1.1)
+                if (idx == allGroups.lastIndex && group.contains('.')) {
+                    val v4 = group.split('.')
+                    val v4Ok = v4.size == 4 && v4.all { p ->
+                        p.isNotEmpty() && p.length <= 3 && p.all { it in '0'..'9' } &&
+                            !(p.length > 1 && p.startsWith('0')) &&
+                            p.toIntOrNull() in 0..255
+                    }
+                    if (!v4Ok) return false
+                    groupCount += 2
+                } else {
+                    if (group.length !in 1..4 || !group.all { it in '0'..'9' || it in 'a'..'f' || it in 'A'..'F' }) {
+                        return false
+                    }
+                    groupCount += 1
+                }
+            }
+            return if (hasCompression) groupCount < 8 else groupCount == 8
         }
 
         private fun percentEncode(input: String): String {
@@ -163,13 +217,28 @@ data class PairingPayload(
                         out.write(' '.code)
                         i++
                     }
-                    else -> {
+                    c.code <= 0x7F -> {
                         out.write(c.code)
                         i++
                     }
+                    else -> {
+                        // Preserve valid UTF-8 code points (including surrogate pairs) without low-byte truncation (F13).
+                        val cp = input.codePointAt(i)
+                        val charCount = Character.charCount(cp)
+                        val utf8 = input.substring(i, i + charCount).toByteArray(Charsets.UTF_8)
+                        out.write(utf8)
+                        i += charCount
+                    }
                 }
             }
-            return Result.success(out.toString(Charsets.UTF_8.name()))
+            return runCatching {
+                val decoder = Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                decoder.decode(ByteBuffer.wrap(out.toByteArray())).toString()
+            }.recoverCatching {
+                throw IllegalArgumentException("Invalid UTF-8 byte sequence in pairing code.", it)
+            }
         }
     }
 }

@@ -32,7 +32,6 @@ use file_transfer::network::sender::{run_send_transfer_with_identity, SendTransf
 use file_transfer::network::state_machine::{TransferStateMachine, V2TransferState};
 use file_transfer::network::tls::{
     build_tls_connector_with_alpn, ferrash_server_name, generate_csprng_hex_256, TlsIdentity,
-    IDENTITY_CERT_FILE, IDENTITY_KEY_DPAPI_FILE, IDENTITY_KEY_FILE,
 };
 use file_transfer::network::transfer::{IncomingApproval, TransferEvent};
 use file_transfer::network::v2_engine::{
@@ -287,26 +286,47 @@ fn v2_manifest_pagination_splits_600_nested_files_cleanly() {
 #[test]
 fn security_dpapi_roundtrip_and_legacy_key_migration_preserves_fingerprint() {
     let secret = b"ferrash-private-key-material-test-32bytes!";
-    let blob = dpapi_protect(secret).expect("DPAPI protect");
-    assert_ne!(blob.as_slice(), secret);
-    let plain = dpapi_unprotect(&blob).expect("DPAPI unprotect");
-    assert_eq!(plain.as_slice(), secret);
+    #[cfg(not(windows))]
+    {
+        assert!(
+            dpapi_protect(secret).is_err(),
+            "non-Windows DPAPI protect must fail closed"
+        );
+        assert!(
+            dpapi_unprotect(secret).is_err(),
+            "non-Windows DPAPI unprotect must fail closed"
+        );
+    }
 
-    // Simulate legacy v1.1 plaintext `identity_key.der` + `identity_cert.der`
-    let dir = make_temp_dir("dpapi-migrate");
-    let generated = TlsIdentity::generate("win-mig-1").unwrap();
-    std::fs::write(dir.join(IDENTITY_CERT_FILE), &generated.cert_der).unwrap();
-    std::fs::write(dir.join(IDENTITY_KEY_FILE), &generated.key_der).unwrap();
+    #[cfg(windows)]
+    {
+        use file_transfer::network::tls::{
+            IDENTITY_CERT_FILE, IDENTITY_KEY_DPAPI_FILE, IDENTITY_KEY_FILE,
+        };
+        let blob = dpapi_protect(secret).expect("DPAPI protect");
+        assert_ne!(blob.as_slice(), secret);
+        let plain = dpapi_unprotect(&blob).expect("DPAPI unprotect");
+        assert_eq!(plain.as_slice(), secret);
 
-    // Loading should migrate one-time to `identity_key.dpapi`, remove plaintext key, & preserve fingerprint!
-    let loaded = TlsIdentity::load_or_generate("win-mig-1", &dir).expect("migrate legacy key");
-    assert_eq!(loaded.fingerprint_hex, generated.fingerprint_hex);
-    assert!(dir.join(IDENTITY_KEY_DPAPI_FILE).exists());
-    assert!(!dir.join(IDENTITY_KEY_FILE).exists(), "plaintext key must be removed after verified DPAPI migration");
+        // Simulate legacy v1.1 plaintext `identity_key.der` + `identity_cert.der`
+        let dir = make_temp_dir("dpapi-migrate");
+        let generated = TlsIdentity::generate("win-mig-1").unwrap();
+        std::fs::write(dir.join(IDENTITY_CERT_FILE), &generated.cert_der).unwrap();
+        std::fs::write(dir.join(IDENTITY_KEY_FILE), &generated.key_der).unwrap();
 
-    // Subsequent reload reads DPAPI file seamlessly
-    let reloaded = TlsIdentity::load_or_generate("win-mig-1", &dir).expect("reload dpapi key");
-    assert_eq!(reloaded.fingerprint_hex, generated.fingerprint_hex);
+        // Loading should migrate one-time to `identity_key.dpapi`, remove plaintext key, & preserve fingerprint!
+        let loaded = TlsIdentity::load_or_generate("win-mig-1", &dir).expect("migrate legacy key");
+        assert_eq!(loaded.fingerprint_hex, generated.fingerprint_hex);
+        assert!(dir.join(IDENTITY_KEY_DPAPI_FILE).exists());
+        assert!(
+            !dir.join(IDENTITY_KEY_FILE).exists(),
+            "plaintext key must be removed after verified DPAPI migration"
+        );
+
+        // Subsequent reload reads DPAPI file seamlessly
+        let reloaded = TlsIdentity::load_or_generate("win-mig-1", &dir).expect("reload dpapi key");
+        assert_eq!(reloaded.fingerprint_hex, generated.fingerprint_hex);
+    }
 }
 
 #[test]

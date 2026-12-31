@@ -2,6 +2,13 @@ package com.ferrash.app.network
 
 import com.ferrash.app.domain.DeviceType
 import com.ferrash.app.domain.ProtocolConstants
+import com.ferrash.app.network.StrictJson.strictArray
+import com.ferrash.app.network.StrictJson.strictBoolean
+import com.ferrash.app.network.StrictJson.strictInt
+import com.ferrash.app.network.StrictJson.strictLong
+import com.ferrash.app.network.StrictJson.strictOptString
+import com.ferrash.app.network.StrictJson.strictString
+import com.ferrash.app.network.StrictJson.strictStringList
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -115,14 +122,17 @@ object FerrashProtocol {
     const val MAX_IDENTITY_FIELD_LEN = 64
 
     fun sanitizeDeviceName(raw: String): String {
-        val cleaned = raw.trim().filterNot { it.isISOControl() }
-        if (cleaned.isEmpty()) {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) {
             throw ProtocolException("Invalid field 'device_name': must not be empty")
         }
-        if (cleaned.length > MAX_IDENTITY_FIELD_LEN) {
+        if (trimmed.any { it.isISOControl() || ProtocolConstants.isSpoofingUnicodeChar(it) }) {
+            throw ProtocolException("Invalid field 'device_name': contains disallowed control, BiDi, or zero-width characters")
+        }
+        if (trimmed.codePointCount(0, trimmed.length) > MAX_IDENTITY_FIELD_LEN) {
             throw ProtocolException("Invalid field 'device_name': exceeds $MAX_IDENTITY_FIELD_LEN characters")
         }
-        return cleaned
+        return trimmed
     }
 
     fun validateDeviceId(raw: String): String {
@@ -185,13 +195,18 @@ object FerrashProtocol {
                 if (msg.files.isEmpty() || msg.files.size > ProtocolConstants.MAX_FILES_PER_OFFER) {
                     throw ProtocolException("Invalid field 'files': count must be 1..=${ProtocolConstants.MAX_FILES_PER_OFFER}")
                 }
+                var totalBytes = 0L
                 for (file in msg.files) {
                     if (!ProtocolConstants.isSafeFileName(file.name)) {
                         throw ProtocolException("Blocked unsafe file name '${file.name}'")
                     }
-                    if (file.sizeBytes < 0L) {
+                    if (file.sizeBytes < 0L || file.sizeBytes > ProtocolConstants.MAX_FILE_SIZE_BYTES) {
                         throw ProtocolException("Invalid file size for '${file.name}'")
                     }
+                    if (Long.MAX_VALUE - totalBytes < file.sizeBytes) {
+                        throw ProtocolException("Total transfer size overflows 64-bit integer")
+                    }
+                    totalBytes += file.sizeBytes
                     val rel = file.relativePath
                     if (rel != null) {
                         if (!ProtocolConstants.isSafeRelativePath(rel)) {
@@ -213,7 +228,9 @@ object FerrashProtocol {
                 if (!ProtocolConstants.isSafeFileName(msg.fileName)) {
                     throw ProtocolException("Blocked unsafe file name '${msg.fileName}'")
                 }
-                if (msg.sizeBytes < 0L) throw ProtocolException("Invalid field 'size_bytes'")
+                if (msg.sizeBytes < 0L || msg.sizeBytes > ProtocolConstants.MAX_FILE_SIZE_BYTES) {
+                    throw ProtocolException("Invalid field 'size_bytes'")
+                }
             }
             is ProtocolMessage.FileDone -> {
                 validateDeviceId(msg.transferId)
@@ -417,88 +434,92 @@ object FerrashProtocol {
 
     internal fun decodeFromJson(raw: String): ProtocolMessage {
         val obj = try {
-            JSONObject(raw)
+            StrictJson.parseObject(raw)
         } catch (e: JSONException) {
             throw ProtocolException("Invalid JSON payload: ${e.message}", e)
         }
 
-        val type = obj.optString("type", "")
+        val type = try {
+            obj.strictString("type")
+        } catch (e: JSONException) {
+            throw ProtocolException("Missing or invalid field 'type': ${e.message}", e)
+        }
         return try {
             when (type) {
                 "hello" -> ProtocolMessage.Hello(
-                    deviceId = obj.getString("device_id"),
-                    deviceName = obj.getString("device_name"),
-                    deviceType = DeviceType.fromProtocolValue(obj.optString("device_type")),
-                    protocolVersion = obj.getString("protocol_version"),
-                    listenPort = obj.getInt("listen_port"),
-                    certFingerprint = obj.optNullableString("cert_fingerprint"),
-                    capabilities = obj.optStringList("capabilities")
+                    deviceId = obj.strictString("device_id"),
+                    deviceName = obj.strictString("device_name"),
+                    deviceType = DeviceType.fromProtocolValue(obj.strictOptString("device_type")),
+                    protocolVersion = obj.strictString("protocol_version"),
+                    listenPort = obj.strictInt("listen_port"),
+                    certFingerprint = obj.strictOptString("cert_fingerprint"),
+                    capabilities = obj.strictStringList("capabilities")
                 )
                 "hello_ack" -> ProtocolMessage.HelloAck(
-                    deviceId = obj.getString("device_id"),
-                    deviceName = obj.getString("device_name"),
-                    deviceType = DeviceType.fromProtocolValue(obj.optString("device_type")),
-                    protocolVersion = obj.getString("protocol_version"),
-                    accepted = obj.getBoolean("accepted"),
-                    reason = obj.optNullableString("reason"),
-                    certFingerprint = obj.optNullableString("cert_fingerprint"),
-                    capabilities = obj.optStringList("capabilities")
+                    deviceId = obj.strictString("device_id"),
+                    deviceName = obj.strictString("device_name"),
+                    deviceType = DeviceType.fromProtocolValue(obj.strictOptString("device_type")),
+                    protocolVersion = obj.strictString("protocol_version"),
+                    accepted = obj.strictBoolean("accepted"),
+                    reason = obj.strictOptString("reason"),
+                    certFingerprint = obj.strictOptString("cert_fingerprint"),
+                    capabilities = obj.strictStringList("capabilities")
                 )
                 "transfer_offer" -> {
-                    val filesJson = obj.getJSONArray("files")
+                    val filesJson = obj.strictArray("files")
                     val files = ArrayList<TransferFileMeta>(filesJson.length())
                     for (i in 0 until filesJson.length()) {
                         val item = filesJson.getJSONObject(i)
                         files.add(
                             TransferFileMeta(
-                                name = item.getString("name"),
-                                sizeBytes = item.getLong("size_bytes"),
-                                relativePath = item.optNullableString("relative_path")
+                                name = item.strictString("name"),
+                                sizeBytes = item.strictLong("size_bytes"),
+                                relativePath = item.strictOptString("relative_path")
                             )
                         )
                     }
                     ProtocolMessage.TransferOffer(
-                        transferId = obj.getString("transfer_id"),
-                        senderId = obj.getString("sender_id"),
-                        senderName = obj.getString("sender_name"),
-                        senderType = DeviceType.fromProtocolValue(obj.optString("sender_type")),
-                        protocolVersion = obj.getString("protocol_version"),
-                        senderFingerprint = obj.optNullableString("sender_fingerprint"),
+                        transferId = obj.strictString("transfer_id"),
+                        senderId = obj.strictString("sender_id"),
+                        senderName = obj.strictString("sender_name"),
+                        senderType = DeviceType.fromProtocolValue(obj.strictOptString("sender_type")),
+                        protocolVersion = obj.strictString("protocol_version"),
+                        senderFingerprint = obj.strictOptString("sender_fingerprint"),
                         files = files
                     )
                 }
                 "transfer_decision" -> ProtocolMessage.TransferDecision(
-                    transferId = obj.getString("transfer_id"),
-                    accepted = obj.getBoolean("accepted"),
-                    reason = obj.optNullableString("reason")
+                    transferId = obj.strictString("transfer_id"),
+                    accepted = obj.strictBoolean("accepted"),
+                    reason = obj.strictOptString("reason")
                 )
                 "file_start" -> ProtocolMessage.FileStart(
-                    transferId = obj.getString("transfer_id"),
-                    fileIndex = obj.getInt("file_index"),
-                    fileName = obj.getString("file_name"),
-                    sizeBytes = obj.getLong("size_bytes")
+                    transferId = obj.strictString("transfer_id"),
+                    fileIndex = obj.strictInt("file_index"),
+                    fileName = obj.strictString("file_name"),
+                    sizeBytes = obj.strictLong("size_bytes")
                 )
                 "file_done" -> ProtocolMessage.FileDone(
-                    transferId = obj.getString("transfer_id"),
-                    fileIndex = obj.getInt("file_index"),
-                    sha256 = obj.getString("sha256")
+                    transferId = obj.strictString("transfer_id"),
+                    fileIndex = obj.strictInt("file_index"),
+                    sha256 = obj.strictString("sha256")
                 )
                 "file_verified" -> ProtocolMessage.FileVerified(
-                    transferId = obj.getString("transfer_id"),
-                    fileIndex = obj.getInt("file_index"),
-                    ok = obj.getBoolean("ok"),
-                    message = obj.optNullableString("message")
+                    transferId = obj.strictString("transfer_id"),
+                    fileIndex = obj.strictInt("file_index"),
+                    ok = obj.strictBoolean("ok"),
+                    message = obj.strictOptString("message")
                 )
                 "transfer_complete" -> ProtocolMessage.TransferComplete(
-                    transferId = obj.getString("transfer_id")
+                    transferId = obj.strictString("transfer_id")
                 )
                 "transfer_cancel" -> ProtocolMessage.TransferCancel(
-                    transferId = obj.getString("transfer_id"),
-                    reason = obj.getString("reason")
+                    transferId = obj.strictString("transfer_id"),
+                    reason = obj.strictString("reason")
                 )
                 "error" -> ProtocolMessage.Error(
-                    code = obj.getString("code"),
-                    message = obj.getString("message")
+                    code = obj.strictString("code"),
+                    message = obj.strictString("message")
                 )
                 else -> throw ProtocolException("Unknown protocol message type '$type'")
             }

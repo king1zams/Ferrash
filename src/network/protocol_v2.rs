@@ -1,7 +1,7 @@
 //! Ferrash Protocol v2 — Normative 16-byte binary framing, manifest pagination,
 //! chunk negotiation, flow control, and resume message codec.
 //!
-//! Synchronized with `PROTOCOL_V2.md` and Android `FerrashProtocolV2.kt`.
+//! Synchronized with `PROTOCOL.md` and Android `FerrashProtocolV2.kt`.
 
 use crate::config::AppConfig;
 use crate::models::device::DeviceType;
@@ -43,12 +43,13 @@ pub const MAX_CHUNK_BYTES: usize = 256 * 1024;
 pub const INITIAL_CREDIT_WINDOW: u32 = 2 * 1024 * 1024; // 2 MiB
 pub const MAX_CREDIT_WINDOW: u32 = 4 * 1024 * 1024; // 4 MiB
 
-/// Hard manifest and frame limits (`PROTOCOL_V2.md` §8).
+/// Hard manifest and frame limits (`PROTOCOL.md` §6).
 pub const MAX_FILES_PER_TRANSFER_V2: usize = 2_000;
 pub const MAX_MANIFEST_PAGE_BYTES: usize = 64 * 1024;
 pub const MAX_MANIFEST_PAGES: usize = 100;
 pub const MAX_MANIFEST_TOTAL_BYTES: usize = 2 * 1024 * 1024;
-pub const MAX_JSON_CONTROL_BYTES: usize = 64 * 1024;
+/// Upper bound for any JSON control message payload (`PROTOCOL.md` §6).
+pub const MAX_JSON_CONTROL_BYTES: usize = MAX_MANIFEST_PAGE_BYTES;
 
 /// Default v2 capability strings.
 pub const V2_CAPABILITIES: &[&str] = &[
@@ -58,7 +59,7 @@ pub const V2_CAPABILITIES: &[&str] = &[
     "bounded_pipeline",
 ];
 
-/// Message type opcodes defined in `PROTOCOL_V2.md` §4.
+/// Message type opcodes defined in `PROTOCOL.md` §3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
 pub enum MsgType {
@@ -129,7 +130,7 @@ impl MsgType {
             | Self::FileStart
             | Self::FileDone
             | Self::FileVerified => 4 * 1024,
-            Self::TransferOffer | Self::ManifestPage => MAX_MANIFEST_PAGE_BYTES,
+            Self::TransferOffer | Self::ManifestPage => MAX_JSON_CONTROL_BYTES,
             Self::TransferDecision
             | Self::TransferComplete
             | Self::ResumeRequest
@@ -433,6 +434,9 @@ pub struct ResumeStatusV2 {
     pub file_index: u32,
     pub prefix_matched: bool,
     pub resume_offset: u64,
+    /// Optional correlation to `RESUME_ACCEPT` header `msg_id` (R10; backward-compatible when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub in_reply_to: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -491,7 +495,7 @@ pub struct V2Frame {
 }
 
 /// Negotiates a mutually supported chunk size in `[MIN_CHUNK_BYTES, MAX_CHUNK_BYTES]`
-/// without requiring 16 KiB multiples (`PROTOCOL_V2.md` §5.1).
+/// without requiring 16 KiB multiples (`PROTOCOL.md` §4).
 pub fn negotiate_chunk_size(
     client_min: u32,
     client_pref: u32,
@@ -545,8 +549,19 @@ pub fn compute_transfer_sha256(file_hashes: &[(u32, String)]) -> String {
     digest_to_hex(&hasher.finalize())
 }
 
-/// Validates a single manifest file entry (filename, relative path, index, and total overflow).
+/// Validates a single manifest file entry (filename, relative path, index, and size bounds).
 pub fn validate_file_entry(entry: &FileEntryV2) -> Result<(), FerrashError> {
+    if entry.size_bytes > crate::network::protocol::MAX_FILE_SIZE_BYTES {
+        return Err(FerrashError::new(
+            ErrorCode::MalformedFrame,
+            format!(
+                "File '{}' size {} exceeds maximum allowed ({} bytes).",
+                entry.name,
+                entry.size_bytes,
+                crate::network::protocol::MAX_FILE_SIZE_BYTES
+            ),
+        ));
+    }
     validate_file_name(&entry.name).map_err(|e| {
         FerrashError::new(
             ErrorCode::InvalidPathOrFilename,
@@ -673,7 +688,7 @@ pub fn paginate_manifest(
     Ok((Vec::new(), pages))
 }
 
-/// Validates decoded v2 message contents according to `PROTOCOL_V2.md`.
+/// Validates decoded v2 message contents according to `PROTOCOL.md`.
 pub fn validate_v2_body(body: &V2FrameBody) -> Result<(), FerrashError> {
     match body {
         V2FrameBody::SessionHello(h) => {

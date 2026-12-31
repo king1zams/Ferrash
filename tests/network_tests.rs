@@ -1,8 +1,11 @@
 use file_transfer::config::PROTOCOL_VERSION;
 use file_transfer::models::device::{ConnectionStatus, DeviceType};
 use file_transfer::network::connection::{
-    connect_and_handshake, handle_incoming_handshake, LocalIdentity,
+    connect_and_handshake, spawn_tls_listener, CancelRegistry, ConnectionEvent, LocalIdentity,
 };
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use tokio::sync::{mpsc, watch};
 use file_transfer::network::protocol::{
     is_compatible_protocol, read_frame, sanitize_device_name, validate_device_id, validate_message,
     write_frame, ProtocolMessage, FRAME_TAG_JSON, MAX_CONTROL_MESSAGE_BYTES,
@@ -79,6 +82,7 @@ async fn tls_handshake_succeeds_and_pins_certificate_fingerprint() {
         .await
         .expect("bind ephemeral listener");
     let server_port = listener.local_addr().expect("local addr").port();
+    drop(listener);
 
     let server_identity = LocalIdentity {
         device_id: "android-peer-02".to_string(),
@@ -90,17 +94,25 @@ async fn tls_handshake_succeeds_and_pins_certificate_fingerprint() {
         receive_ready: true,
     };
 
-    let acceptor = server_tls.acceptor.clone();
-    let server_task = tokio::spawn(async move {
-        // Terima 2 koneksi: pertama sukses, kedua uji mismatch pin gagal di TLS layer
-        let (tcp, peer_addr) = listener.accept().await.expect("accept client 1");
-        let tls = acceptor.accept(tcp).await.expect("tls accept 1");
-        let res = handle_incoming_handshake(tls, peer_addr, &server_identity).await;
-
-        let (tcp2, _) = listener.accept().await.expect("accept client 2");
-        let _ = acceptor.accept(tcp2).await;
-        res
-    });
+    let (_id_tx, id_rx) = watch::channel(server_identity);
+    let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+    let (tx_tx, _tx_rx) = mpsc::unbounded_channel();
+    let registry: CancelRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let shutdown = spawn_tls_listener(
+        &tokio::runtime::Handle::current(),
+        server_port,
+        server_tls,
+        id_rx,
+        registry,
+        conn_tx,
+        tx_tx,
+        None,
+    );
+    loop {
+        if let Some(ConnectionEvent::ListenerStarted { .. }) = conn_rx.recv().await {
+            break;
+        }
+    }
 
     let client_tls = TlsIdentity::generate("windows-host-01").expect("client tls");
     let client_identity = LocalIdentity {
@@ -145,12 +157,18 @@ async fn tls_handshake_succeeds_and_pins_certificate_fingerprint() {
     .expect_err("wrong TLS fingerprint must be rejected");
     assert!(mismatch_err.to_lowercase().contains("tls") || mismatch_err.contains("mismatch"));
 
-    let incoming_peer = server_task
-        .await
-        .expect("join server")
-        .expect("server handshake ok")
-        .expect("peer verified");
-    assert_eq!(incoming_peer.id, "windows-host-01");
+    let mut verified_id = None;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(ConnectionEvent::IncomingPeerVerified { device })) =
+            tokio::time::timeout(std::time::Duration::from_millis(200), conn_rx.recv()).await
+        {
+            verified_id = Some(device.id);
+            break;
+        }
+    }
+    assert_eq!(verified_id.as_deref(), Some("windows-host-01"));
+    let _ = shutdown.send(true);
 }
 
 #[tokio::test]
@@ -160,6 +178,7 @@ async fn tls_handshake_rejects_connecting_to_self() {
         .await
         .expect("bind ephemeral listener");
     let server_port = listener.local_addr().expect("local addr").port();
+    drop(listener);
 
     let same_identity = LocalIdentity {
         device_id: "same-device-uuid".to_string(),
@@ -170,14 +189,25 @@ async fn tls_handshake_rejects_connecting_to_self() {
         receive_folder: PathBuf::from("."),
         receive_ready: true,
     };
-    let server_id = same_identity.clone();
-    let acceptor = tls.acceptor.clone();
-
-    let server_task = tokio::spawn(async move {
-        let (tcp, peer_addr) = listener.accept().await.expect("accept");
-        let tls_stream = acceptor.accept(tcp).await.expect("tls accept");
-        handle_incoming_handshake(tls_stream, peer_addr, &server_id).await
-    });
+    let (_id_tx, id_rx) = watch::channel(same_identity.clone());
+    let (conn_tx, mut conn_rx) = mpsc::unbounded_channel();
+    let (tx_tx, _tx_rx) = mpsc::unbounded_channel();
+    let registry: CancelRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let shutdown = spawn_tls_listener(
+        &tokio::runtime::Handle::current(),
+        server_port,
+        tls,
+        id_rx,
+        registry,
+        conn_tx,
+        tx_tx,
+        None,
+    );
+    loop {
+        if let Some(ConnectionEvent::ListenerStarted { .. }) = conn_rx.recv().await {
+            break;
+        }
+    }
 
     let result = connect_and_handshake(
         IpAddr::V4(Ipv4Addr::LOCALHOST),
@@ -189,7 +219,7 @@ async fn tls_handshake_rejects_connecting_to_self() {
     .await;
 
     assert!(result.is_err());
-    let _ = server_task.await;
+    let _ = shutdown.send(true);
 }
 
 #[tokio::test]

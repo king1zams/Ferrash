@@ -1,4 +1,4 @@
-//! Complete persisted resume subsystem for Ferrash Protocol v2 (`PROTOCOL_V2.md` §6).
+//! Complete persisted resume subsystem for Ferrash Protocol v2 (`PROTOCOL.md` §5).
 //!
 //! Security & correctness guarantees:
 //! - Transfers are keyed by composite `(authenticated_peer_fingerprint, transfer_id)` — never
@@ -10,10 +10,14 @@
 //! - Revoking a peer immediately purges its resume metadata and partial files.
 
 use crate::network::errors::{log_security_or_net, ErrorCode, FerrashError};
-use crate::network::protocol_v2::FileEntryV2;
+use crate::network::protocol::{validate_device_id, validate_sha256_hex, MAX_FILE_SIZE_BYTES};
+use crate::network::protocol_v2::{FileEntryV2, MAX_FILES_PER_TRANSFER_V2};
 use crate::network::tls::{constant_time_eq, generate_csprng_hex_256};
 use crate::network::transfer::digest_to_hex;
-use crate::storage::file_manager::ConflictResolution;
+use crate::storage::file_manager::{
+    is_reserved_ferrash_temp_name, validate_file_name, validate_relative_path,
+    verify_parent_contained_no_reparse, ConflictResolution,
+};
 use crate::storage::win_security::{
     apply_owner_only_acl, atomic_commit_file, is_reparse_point_or_symlink,
 };
@@ -270,11 +274,16 @@ impl ResumeStore {
         let _guard = self.io_lock.lock().ok()?;
         let path = self.record_path(key);
         let raw = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&raw).ok()
+        let rec: ResumeSessionRecord = serde_json::from_str(&raw).ok()?;
+        if !validate_loaded_resume_record(&rec, Some(key)) {
+            return None;
+        }
+        Some(rec)
     }
 
     /// Validates an incoming `RESUME_REQUEST` against authenticated peer, revocation state,
     /// constant-time token match, expiry, manifest digest, and real SHA-256 of existing `.part` prefix.
+    #[allow(clippy::too_many_arguments)]
     pub fn validate_and_hash_partial(
         &self,
         key: &CompositeTransferKey,
@@ -283,6 +292,52 @@ impl ResumeStore {
         file_index: u32,
         expected_size: u64,
         peer_is_revoked: bool,
+    ) -> Result<VerifiedResumeTarget, FerrashError> {
+        self.validate_and_hash_partial_inner(
+            key,
+            presented_token,
+            manifest_sha256,
+            file_index,
+            expected_size,
+            peer_is_revoked,
+            None,
+        )
+    }
+
+    /// Validates resume metadata & `.part` integrity while binding BOTH `record.save_dir` and
+    /// `temp_part_path` strictly inside the user's currently configured `approved_receive_root` (R7).
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_and_hash_partial_in_root(
+        &self,
+        key: &CompositeTransferKey,
+        presented_token: &str,
+        manifest_sha256: &str,
+        file_index: u32,
+        expected_size: u64,
+        peer_is_revoked: bool,
+        approved_receive_root: &Path,
+    ) -> Result<VerifiedResumeTarget, FerrashError> {
+        self.validate_and_hash_partial_inner(
+            key,
+            presented_token,
+            manifest_sha256,
+            file_index,
+            expected_size,
+            peer_is_revoked,
+            Some(approved_receive_root),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_and_hash_partial_inner(
+        &self,
+        key: &CompositeTransferKey,
+        presented_token: &str,
+        manifest_sha256: &str,
+        file_index: u32,
+        expected_size: u64,
+        peer_is_revoked: bool,
+        approved_receive_root: Option<&Path>,
     ) -> Result<VerifiedResumeTarget, FerrashError> {
         if peer_is_revoked {
             self.invalidate_peer(&key.peer_fingerprint);
@@ -295,7 +350,7 @@ impl ResumeStore {
         let record = self.load_session(key).ok_or_else(|| {
             FerrashError::new(
                 ErrorCode::ResumeTokenInvalid,
-                "No resumable transfer exists for this peer and transfer ID.",
+                "No valid resumable transfer exists for this peer and transfer ID.",
             )
         })?;
 
@@ -342,6 +397,26 @@ impl ResumeStore {
                     format!("Unknown file_index {file_index} in resume request."),
                 )
             })?;
+
+        // Bind `record.save_dir` and `temp_part_path` to the user's currently configured receive root (R7).
+        if let Some(approved_root) = approved_receive_root {
+            if !is_dir_contained_in_approved_root(approved_root, &record.save_dir)
+                || !validate_resume_part_path(approved_root, &file_entry.temp_part_path)
+            {
+                return Err(FerrashError::new(
+                    ErrorCode::ResumeManifestMismatch,
+                    "Persisted resume record escapes configured receive folder.",
+                ));
+            }
+        }
+
+        // Re-verify persisted path containment invariants right before touching `.part` on disk (F10).
+        if !validate_resume_part_path(&record.save_dir, &file_entry.temp_part_path) {
+            return Err(FerrashError::new(
+                ErrorCode::ResumeManifestMismatch,
+                "Persisted resume record failed path containment validation.",
+            ));
+        }
 
         if file_entry.expected_size != expected_size {
             return Err(FerrashError::new(
@@ -441,7 +516,7 @@ impl ResumeStore {
         Ok(Some(record))
     }
 
-    /// Discards metadata for `key` and optionally deletes any un-committed `.part` files.
+    /// Discards metadata for `key` and safely deletes only verified `.ferrash-*.part` files inside `save_dir` (F10).
     pub fn discard_session(&self, key: &CompositeTransferKey, delete_part_files: bool) {
         let Ok(_guard) = self.io_lock.lock() else {
             return;
@@ -451,8 +526,8 @@ impl ResumeStore {
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(rec) = serde_json::from_str::<ResumeSessionRecord>(&raw) {
                     for f in &rec.files {
-                        if !f.completed && f.temp_part_path.exists() {
-                            let _ = std::fs::remove_file(&f.temp_part_path);
+                        if !f.completed {
+                            safe_delete_temp_part(&rec.save_dir, &f.temp_part_path);
                         }
                     }
                 }
@@ -461,7 +536,7 @@ impl ResumeStore {
         let _ = std::fs::remove_file(path);
     }
 
-    /// Removes all resume sessions and uncommitted `.part` files belonging to a revoked peer.
+    /// Removes all resume sessions and safely deletes verified `.ferrash-*.part` files belonging to a revoked peer (F10).
     pub fn invalidate_peer(&self, peer_fingerprint: &str) {
         let Ok(_guard) = self.io_lock.lock() else {
             return;
@@ -479,8 +554,8 @@ impl ResumeStore {
                 if let Ok(rec) = serde_json::from_str::<ResumeSessionRecord>(&raw) {
                     if rec.peer_fingerprint.eq_ignore_ascii_case(peer_fingerprint) {
                         for f in &rec.files {
-                            if !f.completed && f.temp_part_path.exists() {
-                                let _ = std::fs::remove_file(&f.temp_part_path);
+                            if !f.completed {
+                                safe_delete_temp_part(&rec.save_dir, &f.temp_part_path);
                             }
                         }
                         let _ = std::fs::remove_file(&p);
@@ -521,8 +596,8 @@ impl ResumeStore {
             match serde_json::from_str::<ResumeSessionRecord>(&raw) {
                 Ok(rec) if rec.is_expired_at(now) => {
                     for f in &rec.files {
-                        if !f.completed && f.temp_part_path.exists() {
-                            let _ = std::fs::remove_file(&f.temp_part_path);
+                        if !f.completed {
+                            safe_delete_temp_part(&rec.save_dir, &f.temp_part_path);
                         }
                     }
                     let _ = std::fs::remove_file(&p);
@@ -558,8 +633,8 @@ impl ResumeStore {
         let to_evict = sessions.len() - MAX_RETAINED_RESUME_SESSIONS + 1;
         for (_, p, rec) in sessions.into_iter().take(to_evict) {
             for f in &rec.files {
-                if !f.completed && f.temp_part_path.exists() {
-                    let _ = std::fs::remove_file(&f.temp_part_path);
+                if !f.completed {
+                    safe_delete_temp_part(&rec.save_dir, &f.temp_part_path);
                 }
             }
             let _ = std::fs::remove_file(p);
@@ -610,7 +685,7 @@ impl ResumeStore {
             }
             if let Ok(raw) = std::fs::read_to_string(&path) {
                 if let Ok(rec) = serde_json::from_str::<ResumeSessionRecord>(&raw) {
-                    if !rec.is_expired_at(now) {
+                    if !rec.is_expired_at(now) && validate_loaded_resume_record(&rec, None) {
                         out.push(rec);
                     }
                 }
@@ -804,7 +879,11 @@ impl OutboundResumeStore {
         let Ok(raw) = std::fs::read_to_string(&self.meta_file) else {
             return Vec::new();
         };
-        serde_json::from_str(&raw).unwrap_or_default()
+        serde_json::from_str::<Vec<PersistedOutboundResume>>(&raw)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(validate_loaded_outbound_resume)
+            .collect()
     }
 
     fn write_all_locked(&self, records: &[PersistedOutboundResume]) -> Result<(), FerrashError> {
@@ -858,4 +937,201 @@ pub fn now_unix_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+/// Verifies that `candidate_dir` is canonically equal to or contained within `approved_root`
+/// without traversing any symlink or Windows NTFS reparse point (R7).
+pub fn is_dir_contained_in_approved_root(approved_root: &Path, candidate_dir: &Path) -> bool {
+    if !approved_root.is_absolute() || !candidate_dir.is_absolute() {
+        return false;
+    }
+    if is_reparse_point_or_symlink(approved_root) || is_reparse_point_or_symlink(candidate_dir) {
+        return false;
+    }
+    let Ok(canon_root) = std::fs::canonicalize(approved_root) else {
+        return false;
+    };
+    let Ok(canon_candidate) = std::fs::canonicalize(candidate_dir) else {
+        return false;
+    };
+    if !canon_candidate.starts_with(&canon_root) {
+        return false;
+    }
+    if let Ok(rel) = canon_candidate.strip_prefix(&canon_root) {
+        let mut cursor = canon_root;
+        for comp in rel.components() {
+            cursor.push(comp.as_os_str());
+            if is_reparse_point_or_symlink(&cursor) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Validates that a `.part` path in a persisted resume record is strictly contained within
+/// `save_dir`, matches the reserved `.ferrash-*.part` naming convention, and is not a symlink
+/// or junction (F10).
+pub fn validate_resume_part_path(save_dir: &Path, part_path: &Path) -> bool {
+    if !save_dir.is_absolute() || !part_path.is_absolute() {
+        return false;
+    }
+    if is_reparse_point_or_symlink(save_dir) || is_reparse_point_or_symlink(part_path) {
+        return false;
+    }
+    let Some(file_name) = part_path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    if !is_reserved_ferrash_temp_name(file_name) {
+        return false;
+    }
+    if verify_parent_contained_no_reparse(save_dir, part_path).is_err() {
+        return false;
+    }
+    if part_path.exists() {
+        let Ok(meta) = std::fs::symlink_metadata(part_path) else {
+            return false;
+        };
+        if !meta.file_type().is_file() {
+            return false;
+        }
+        let Ok(canon_root) = std::fs::canonicalize(save_dir) else {
+            return false;
+        };
+        let Ok(canon_part) = std::fs::canonicalize(part_path) else {
+            return false;
+        };
+        if !canon_part.starts_with(&canon_root) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Re-validates a deserialized receiver-side resume record loaded from disk before trusting
+/// any of its fields (F10). Rejects tampered paths, invalid sizes, malformed digests/tokens,
+/// and mismatched keys.
+pub fn validate_loaded_resume_record(
+    rec: &ResumeSessionRecord,
+    expected_key: Option<&CompositeTransferKey>,
+) -> bool {
+    if validate_device_id(&rec.transfer_id).is_err() {
+        return false;
+    }
+    if rec.peer_fingerprint.is_empty() || rec.peer_fingerprint.len() > 128 {
+        return false;
+    }
+    if let Some(k) = expected_key {
+        if rec.transfer_id != k.transfer_id
+            || !rec.peer_fingerprint.eq_ignore_ascii_case(&k.peer_fingerprint)
+        {
+            return false;
+        }
+    }
+    if validate_sha256_hex(&rec.manifest_sha256).is_err() {
+        return false;
+    }
+    if rec.resume_token.len() != 64
+        || !rec.resume_token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    if rec.created_at_unix > rec.expires_at_unix {
+        return false;
+    }
+    if !rec.save_dir.is_absolute() || is_reparse_point_or_symlink(&rec.save_dir) {
+        return false;
+    }
+    if rec.files.is_empty() || rec.files.len() > MAX_FILES_PER_TRANSFER_V2 {
+        return false;
+    }
+    let mut seen_indices = HashSet::with_capacity(rec.files.len());
+    let mut total_size: u64 = 0;
+    for f in &rec.files {
+        if !seen_indices.insert(f.file_index) {
+            return false;
+        }
+        if validate_file_name(&f.name).is_err() {
+            return false;
+        }
+        if let Some(rel) = f.relative_path.as_deref() {
+            if validate_relative_path(rel).is_err() {
+                return false;
+            }
+        }
+        if f.expected_size > MAX_FILE_SIZE_BYTES {
+            return false;
+        }
+        total_size = match total_size.checked_add(f.expected_size) {
+            Some(v) => v,
+            None => return false,
+        };
+        if !validate_resume_part_path(&rec.save_dir, &f.temp_part_path) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Re-validates a deserialized sender-side outbound resume record loaded from disk (F10).
+pub fn validate_loaded_outbound_resume(rec: &PersistedOutboundResume) -> bool {
+    if validate_device_id(&rec.transfer_id).is_err() {
+        return false;
+    }
+    if validate_sha256_hex(&rec.manifest_sha256).is_err() {
+        return false;
+    }
+    if rec.resume_token.len() != 64
+        || !rec.resume_token.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return false;
+    }
+    if rec.target_port == 0 || rec.target_ip.trim().is_empty() {
+        return false;
+    }
+    if rec.created_at_unix > rec.expires_at_unix {
+        return false;
+    }
+    if rec.files.is_empty() || rec.files.len() > MAX_FILES_PER_TRANSFER_V2 {
+        return false;
+    }
+    let mut seen_indices = HashSet::with_capacity(rec.files.len());
+    let mut total_size: u64 = 0;
+    for f in &rec.files {
+        if !seen_indices.insert(f.file_index) {
+            return false;
+        }
+        if validate_file_name(&f.name).is_err() {
+            return false;
+        }
+        if let Some(rel) = f.relative_path.as_deref() {
+            if validate_relative_path(rel).is_err() {
+                return false;
+            }
+        }
+        if f.expected_size > MAX_FILE_SIZE_BYTES {
+            return false;
+        }
+        total_size = match total_size.checked_add(f.expected_size) {
+            Some(v) => v,
+            None => return false,
+        };
+    }
+    rec.total_bytes == total_size && rec.transferred_bytes <= total_size
+}
+
+/// Deletes a `.ferrash-*.part` file ONLY after proving it is a regular file strictly inside
+/// `save_dir` and not a symlink/junction (F10). Never deletes arbitrary user files.
+pub fn safe_delete_temp_part(save_dir: &Path, part_path: &Path) {
+    if !validate_resume_part_path(save_dir, part_path) {
+        log_security_or_net(
+            "ResumeStore",
+            "refused_unsafe_part_delete",
+            &[("reason", "path_validation_failed")],
+        );
+        return;
+    }
+    if part_path.exists() && !is_reparse_point_or_symlink(part_path) {
+        let _ = std::fs::remove_file(part_path);
+    }
 }

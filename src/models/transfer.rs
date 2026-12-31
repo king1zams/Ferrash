@@ -211,7 +211,9 @@ pub struct IncomingTransferRequest {
 
 impl IncomingTransferRequest {
     pub fn total_bytes(&self) -> u64 {
-        self.files.iter().map(|(_, size)| *size).sum()
+        self.files
+            .iter()
+            .fold(0u64, |acc, (_, size)| acc.saturating_add(*size))
     }
 
     pub fn file_count(&self) -> usize {

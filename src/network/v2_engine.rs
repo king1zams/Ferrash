@@ -46,9 +46,11 @@ use crate::network::transfer::{
     TransferEvent, TransferProgressUpdate,
 };
 use crate::storage::file_manager::{
-    check_sufficient_disk_space, ensure_receive_dir, find_existing_conflicts_with_relpaths,
-    resolve_safe_destination, resolve_safe_subdirectory, validate_file_name, ConflictResolution,
-    TempFileGuard,
+    check_sufficient_disk_space_with_reserved, cleanup_empty_created_dirs, ensure_receive_dir,
+    find_existing_conflicts_with_relpaths, open_fresh_part_file, open_resume_part_file,
+    resolve_safe_destination, resolve_safe_subdirectory, resolve_safe_subdirectory_tracking,
+    safe_commit_part_file, validate_file_name, validate_manifest_paths_and_collisions,
+    ConflictResolution, FileSecurityError, TempFileGuard,
 };
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -63,13 +65,22 @@ use tokio::sync::{mpsc, oneshot, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::time::timeout;
 use uuid::Uuid;
 
-/// Hard resource limits enforced by `ConnectionLimits` (`PROTOCOL_V2.md` §8).
+/// Hard resource limits enforced by `ConnectionLimits` (`PROTOCOL.md` §6).
 pub const MAX_INCOMING_CONNECTIONS: usize = 16;
 pub const MAX_CONCURRENT_HANDSHAKES: usize = 8;
 pub const MAX_CONNECTIONS_PER_PEER_IP: usize = 4;
 pub const MAX_PENDING_APPROVALS: usize = 8;
 pub const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 pub const SESSION_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+/// Absolute phase deadlines & progress watchdogs preventing slow-drip pinning (F9).
+pub const MANIFEST_PHASE_DEADLINE: Duration = Duration::from_secs(30);
+pub const TRANSFER_PROGRESS_WINDOW: Duration = Duration::from_secs(15);
+pub const MIN_PROGRESS_BYTES_PER_WINDOW: u64 = 16 * 1024;
+pub const MAX_SESSION_PINGS: usize = 16;
+pub const MAX_CONSECUTIVE_NON_DATA_FRAMES: usize = 16;
+pub const WINDOW_WAIT_DEADLINE: Duration = Duration::from_secs(30);
+pub const MIN_USEFUL_WINDOW_CREDIT: u32 = 4 * 1024;
+pub const MAX_CONSECUTIVE_TINY_CREDITS: usize = 8;
 
 /// Immutable background receiving policy published atomically via `watch::Sender<Arc<ReceivePolicy>>`.
 /// Enables Auto Accept & security rejections without waiting for `eframe::App::update()` (fixes V1-06).
@@ -143,6 +154,7 @@ pub struct ConnectionLimits {
     pub pending_approvals: Arc<Semaphore>,
     pub active_transfers: Arc<Semaphore>,
     per_ip: Arc<Mutex<HashMap<IpAddr, usize>>>,
+    reserved_disk_bytes: Arc<Mutex<u64>>,
 }
 
 impl ConnectionLimits {
@@ -153,6 +165,7 @@ impl ConnectionLimits {
             pending_approvals: Arc::new(Semaphore::new(MAX_PENDING_APPROVALS)),
             active_transfers: Arc::new(Semaphore::new(max_active_transfers.clamp(1, 8))),
             per_ip: Arc::new(Mutex::new(HashMap::new())),
+            reserved_disk_bytes: Arc::new(Mutex::new(0)),
         }
     }
 
@@ -186,6 +199,65 @@ impl ConnectionLimits {
 
     pub fn try_acquire_active_transfer(&self) -> Option<OwnedSemaphorePermit> {
         self.active_transfers.clone().try_acquire_owned().ok()
+    }
+
+    /// Pre-checks disk space accounting for bytes already reserved by concurrent active transfers.
+    pub fn check_disk_space_with_reservations(
+        &self,
+        dir: &Path,
+        required_bytes: u64,
+    ) -> Result<(), FileSecurityError> {
+        let already_reserved = self
+            .reserved_disk_bytes
+            .lock()
+            .map(|g| *g)
+            .map_err(|_| FileSecurityError::Io("disk reservation lock poisoned".to_string()))?;
+        check_sufficient_disk_space_with_reserved(dir, required_bytes, already_reserved)
+    }
+
+    /// Atomically verifies available disk space minus concurrent reservations and reserves `required_bytes`
+    /// until the returned `DiskSpaceGuard` is dropped (prevents concurrent overcommit across v1 & v2).
+    pub fn try_reserve_disk_space(
+        &self,
+        dir: &Path,
+        required_bytes: u64,
+    ) -> Result<DiskSpaceGuard, FileSecurityError> {
+        let mut guard = self
+            .reserved_disk_bytes
+            .lock()
+            .map_err(|_| FileSecurityError::Io("disk reservation lock poisoned".to_string()))?;
+        check_sufficient_disk_space_with_reserved(dir, required_bytes, *guard)?;
+        let next = guard.checked_add(required_bytes).ok_or_else(|| {
+            FileSecurityError::Io(
+                "insufficient storage: concurrent reservation overflow".to_string(),
+            )
+        })?;
+        *guard = next;
+        Ok(DiskSpaceGuard {
+            bytes: required_bytes,
+            reserved_disk_bytes: self.reserved_disk_bytes.clone(),
+        })
+    }
+
+    pub fn current_reserved_disk_bytes(&self) -> u64 {
+        self.reserved_disk_bytes
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(u64::MAX)
+    }
+}
+
+/// RAII guard that releases reserved disk bytes when an active transfer completes, fails, or cancels.
+pub struct DiskSpaceGuard {
+    bytes: u64,
+    reserved_disk_bytes: Arc<Mutex<u64>>,
+}
+
+impl Drop for DiskSpaceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.reserved_disk_bytes.lock() {
+            *guard = guard.saturating_sub(self.bytes);
+        }
     }
 }
 
@@ -586,10 +658,14 @@ where
         receive_ready: true,
     };
 
-    // 2. Session command loop: supports pure handshake close, PING/PONG, TRANSFER_OFFER, or RESUME_REQUEST.
+    let mut last_peer_msg_id: u32 = hello_frame.header.msg_id;
+    let idle_deadline = tokio::time::Instant::now() + SESSION_IDLE_TIMEOUT;
+    let mut ping_count: usize = 0;
+
+    // 2. Session command loop: absolute deadline not reset by PING (F9) + monotonic msg_id (F15).
     loop {
-        let next = match timeout(
-            SESSION_IDLE_TIMEOUT,
+        let next = match tokio::time::timeout_at(
+            idle_deadline,
             read_v2_frame_into(&mut stream, &mut chunk_buf, negotiated_chunk as usize),
         )
         .await
@@ -609,8 +685,24 @@ where
             }
         };
 
+        if let Err(err) = check_monotonic_peer_msg_id(&mut last_peer_msg_id, next.header.msg_id) {
+            send_v2_error(&mut stream, next.header.stream_id, alloc_msg_id(), &err).await;
+            graceful_tls_shutdown(&mut stream).await;
+            return Some(verified_device);
+        }
+
         match next.body {
             V2FrameBody::Ping(data) => {
+                ping_count += 1;
+                if ping_count > MAX_SESSION_PINGS {
+                    let err = FerrashError::new(
+                        ErrorCode::MalformedFrame,
+                        "Too many PING frames on idle v2 session.",
+                    );
+                    send_v2_error(&mut stream, 0, alloc_msg_id(), &err).await;
+                    graceful_tls_shutdown(&mut stream).await;
+                    return Some(verified_device);
+                }
                 let _ = timeout(
                     HANDSHAKE_TIMEOUT,
                     write_v2_ping_pong(&mut stream, true, alloc_msg_id(), &data),
@@ -632,6 +724,7 @@ where
                     negotiated_chunk as usize,
                     &mut chunk_buf,
                     &mut next_msg_id,
+                    &mut last_peer_msg_id,
                     &ctx,
                 )
                 .await;
@@ -648,6 +741,7 @@ where
                     negotiated_chunk as usize,
                     &mut chunk_buf,
                     &mut next_msg_id,
+                    &mut last_peer_msg_id,
                     &ctx,
                 )
                 .await;
@@ -678,6 +772,7 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
     negotiated_chunk: usize,
     chunk_buf: &mut [u8],
     next_msg_id: &mut u32,
+    last_peer_msg_id: &mut u32,
     ctx: &V2ServerContext,
 ) {
     let mut alloc_id = || {
@@ -689,15 +784,16 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
     let mut sm = TransferStateMachine::new(V2TransferState::Authenticating);
     let _ = sm.transition(V2TransferState::OfferSent);
 
-    // 1. Assemble full manifest (inline or paginated MANIFEST_PAGE frames) BEFORE approval/disk ops.
+    // 1. Assemble full manifest under an absolute manifest phase deadline (F9) BEFORE approval/disk ops.
+    let manifest_deadline = tokio::time::Instant::now() + MANIFEST_PHASE_DEADLINE;
     let files: Vec<FileEntryV2> = if offer.manifest_pages == 0 {
         offer.files.clone()
     } else {
         let mut collected = Vec::with_capacity(offer.total_files as usize);
         let mut total_manifest_bytes = 0usize;
         for expected_page in 0..offer.manifest_pages {
-            let page_frame = match timeout(
-                STREAM_IO_TIMEOUT,
+            let page_frame = match tokio::time::timeout_at(
+                manifest_deadline,
                 read_v2_frame_into(stream, chunk_buf, negotiated_chunk),
             )
             .await
@@ -716,6 +812,10 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
                     return;
                 }
             };
+            if let Err(err) = check_monotonic_peer_msg_id(last_peer_msg_id, page_frame.header.msg_id) {
+                send_v2_error(stream, stream_id, alloc_id(), &err).await;
+                return;
+            }
             total_manifest_bytes += page_frame.header.payload_len as usize;
             if total_manifest_bytes > MAX_MANIFEST_TOTAL_BYTES
                 || (expected_page as usize) >= MAX_MANIFEST_PAGES
@@ -733,6 +833,17 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
                         && page.page_index == expected_page
                         && page.total_pages == offer.manifest_pages =>
                 {
+                    // Reject manifest entry amplification immediately before materializing excess entries (F5).
+                    if collected.len().saturating_add(page.files.len())
+                        > offer.total_files as usize
+                    {
+                        let err = FerrashError::new(
+                            ErrorCode::MalformedFrame,
+                            "Paginated manifest entries exceed declared total_files.",
+                        );
+                        send_v2_error(stream, stream_id, alloc_id(), &err).await;
+                        return;
+                    }
                     collected.extend(page.files);
                 }
                 _ => {
@@ -872,8 +983,32 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
-    // Disk space pre-check BEFORE approval (V1-09 / Section 7)
-    if let Err(err) = check_sufficient_disk_space(&policy.receive_folder, total_bytes) {
+    let rel_entries: Vec<(String, Option<String>)> = files
+        .iter()
+        .map(|f| (f.name.clone(), f.relative_path.clone()))
+        .collect();
+
+    // Pre-approval manifest collision, Unicode normalization, file-vs-dir, and path length validation (F12).
+    if let Err(err) = validate_manifest_paths_and_collisions(&policy.receive_folder, &rel_entries) {
+        ctx.cancel_registry.remove(&composite_key);
+        let _ = sm.transition(V2TransferState::Rejected);
+        send_v2_reject(
+            stream,
+            stream_id,
+            alloc_id(),
+            &offer.transfer_id,
+            ErrorCode::InvalidPathOrFilename,
+            &err.to_string(),
+        )
+        .await;
+        return;
+    }
+
+    // Disk space pre-check BEFORE approval (accounting for concurrent active reservations).
+    if let Err(err) = ctx
+        .limits
+        .check_disk_space_with_reservations(&policy.receive_folder, total_bytes)
+    {
         ctx.cancel_registry.remove(&composite_key);
         let _ = sm.transition(V2TransferState::Rejected);
         send_v2_reject(
@@ -918,10 +1053,6 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
         };
 
         let _ = sm.transition(V2TransferState::WaitingForApproval);
-        let rel_entries: Vec<(String, Option<String>)> = files
-            .iter()
-            .map(|f| (f.name.clone(), f.relative_path.clone()))
-            .collect();
         let conflicts = find_existing_conflicts_with_relpaths(&policy.receive_folder, &rel_entries);
         let short_fp = authenticated_peer_fp
             .map(format_short_fingerprint)
@@ -935,7 +1066,15 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
             sender_ip: peer_addr.ip().to_string(),
             sender_fingerprint: short_fp,
             authenticated_fingerprint: authenticated_peer_fp.map(|s| s.to_string()),
-            files: files.iter().map(|f| (f.name.clone(), f.size_bytes)).collect(),
+            files: files
+                .iter()
+                .map(|f| {
+                    (
+                        f.relative_path.clone().unwrap_or_else(|| f.name.clone()),
+                        f.size_bytes,
+                    )
+                })
+                .collect(),
             conflicting_files: conflicts,
             selected_conflict_resolution: ConflictResolution::Rename,
             trust_sender: false,
@@ -1020,45 +1159,76 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     }
 
-    // Re-check disk space on chosen `approval.save_dir`
-    if let Err(err) = check_sufficient_disk_space(&approval.save_dir, total_bytes) {
-        ctx.cancel_registry.remove(&composite_key);
-        let _ = sm.transition(V2TransferState::Rejected);
-        send_v2_reject(
-            stream,
-            stream_id,
-            alloc_id(),
-            &offer.transfer_id,
-            ErrorCode::InsufficientStorage,
-            &err.to_string(),
-        )
-        .await;
-        return;
+    // Atomically reserve disk space on chosen `approval.save_dir` so concurrent transfers cannot overcommit.
+    let _disk_guard = match ctx
+        .limits
+        .try_reserve_disk_space(&approval.save_dir, total_bytes)
+    {
+        Ok(g) => g,
+        Err(err) => {
+            ctx.cancel_registry.remove(&composite_key);
+            let _ = sm.transition(V2TransferState::Rejected);
+            send_v2_reject(
+                stream,
+                stream_id,
+                alloc_id(),
+                &offer.transfer_id,
+                ErrorCode::InsufficientStorage,
+                &err.to_string(),
+            )
+            .await;
+            return;
+        }
+    };
+
+    // Re-validate manifest path lengths against user-selected `approval.save_dir` if different (F12).
+    if approval.save_dir != policy.receive_folder {
+        if let Err(err) = validate_manifest_paths_and_collisions(&approval.save_dir, &rel_entries) {
+            ctx.cancel_registry.remove(&composite_key);
+            let _ = sm.transition(V2TransferState::Rejected);
+            send_v2_reject(
+                stream,
+                stream_id,
+                alloc_id(),
+                &offer.transfer_id,
+                ErrorCode::InvalidPathOrFilename,
+                &err.to_string(),
+            )
+            .await;
+            return;
+        }
     }
 
-    // Prepare safe per-file temp `.part` paths and create persisted resume session (when mTLS authenticated)
+    // Prepare unpredictable CSPRNG per-file temp `.part` paths (fixes F3 deterministic collision/symlink risk)
+    // and track newly created subdirectories so empty trees are cleaned up on fail/cancel (F12).
     let mut part_paths: Vec<PathBuf> = Vec::with_capacity(files.len());
+    let mut created_dirs: Vec<PathBuf> = Vec::new();
     for entry in &files {
         let target_dir = match entry.relative_path.as_deref() {
-            Some(rel) => match resolve_safe_subdirectory(&approval.save_dir, rel) {
-                Ok((dir, _)) => dir,
-                Err(err) => {
-                    ctx.cancel_registry.remove(&composite_key);
-                    send_v2_reject(
-                        stream,
-                        stream_id,
-                        alloc_id(),
-                        &offer.transfer_id,
-                        ErrorCode::InvalidPathOrFilename,
-                        &err.to_string(),
-                    )
-                    .await;
-                    return;
+            Some(rel) => {
+                match resolve_safe_subdirectory_tracking(&approval.save_dir, rel, &mut created_dirs)
+                {
+                    Ok((dir, _)) => dir,
+                    Err(err) => {
+                        cleanup_empty_created_dirs(&created_dirs);
+                        ctx.cancel_registry.remove(&composite_key);
+                        send_v2_reject(
+                            stream,
+                            stream_id,
+                            alloc_id(),
+                            &offer.transfer_id,
+                            ErrorCode::InvalidPathOrFilename,
+                            &err.to_string(),
+                        )
+                        .await;
+                        return;
+                    }
                 }
-            },
+            }
             None => match ensure_receive_dir(&approval.save_dir) {
                 Ok(dir) => dir,
                 Err(err) => {
+                    cleanup_empty_created_dirs(&created_dirs);
                     ctx.cancel_registry.remove(&composite_key);
                     send_v2_reject(
                         stream,
@@ -1073,11 +1243,7 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
                 }
             },
         };
-        let part_name = format!(
-            ".ferrash-{}-{}.part",
-            composite_key.storage_id().get(..16).unwrap_or("tx"),
-            entry.index
-        );
+        let part_name = format!(".ferrash-{}.part", Uuid::new_v4());
         part_paths.push(target_dir.join(part_name));
     }
 
@@ -1124,6 +1290,7 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
     {
         ctx.cancel_registry.remove(&composite_key);
         ctx.resume_store.discard_session(&composite_key, true);
+        cleanup_empty_created_dirs(&created_dirs);
         return;
     }
 
@@ -1156,6 +1323,7 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
             &mut tracker,
             &mut overall_received,
             next_msg_id,
+            last_peer_msg_id,
             &ctx.transfer_event_tx,
             &ctx.repaint_ctx,
         )
@@ -1179,6 +1347,7 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
                 ctx.cancel_registry.remove(&composite_key);
                 if !keep_partial {
                     ctx.resume_store.discard_session(&composite_key, true);
+                    cleanup_empty_created_dirs(&created_dirs);
                 }
                 emit_v2_cancelled(
                     &ctx.transfer_event_tx,
@@ -1212,6 +1381,7 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
                 let _ = sm.transition(V2TransferState::Failed);
                 ctx.cancel_registry.remove(&composite_key);
                 ctx.resume_store.discard_session(&composite_key, true);
+                cleanup_empty_created_dirs(&created_dirs);
                 emit_v2_failed(
                     &ctx.transfer_event_tx,
                     &ctx.repaint_ctx,
@@ -1235,6 +1405,13 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
     )
     .await
     {
+        if let Err(err) = check_monotonic_peer_msg_id(last_peer_msg_id, frame.header.msg_id) {
+            send_v2_error(stream, stream_id, alloc_msg_id(next_msg_id), &err).await;
+            ctx.cancel_registry.remove(&composite_key);
+            ctx.resume_store.discard_session(&composite_key, true);
+            cleanup_empty_created_dirs(&created_dirs);
+            return;
+        }
         if let V2FrameBody::TransferComplete(tc) = frame.body {
             let ok = tc.transfer_id == offer.transfer_id
                 && tc.files_sent as usize == files.len()
@@ -1264,6 +1441,7 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
             if !ok {
                 ctx.cancel_registry.remove(&composite_key);
                 ctx.resume_store.discard_session(&composite_key, true);
+                cleanup_empty_created_dirs(&created_dirs);
                 emit_v2_failed(
                     &ctx.transfer_event_tx,
                     &ctx.repaint_ctx,
@@ -1299,7 +1477,7 @@ async fn handle_v2_incoming_offer<S: AsyncRead + AsyncWrite + Unpin>(
     }
 }
 
-/// Handles an incoming `RESUME_REQUEST` over an authenticated v2 TLS 1.3 session (`PROTOCOL_V2.md` §6).
+/// Handles an incoming `RESUME_REQUEST` over an authenticated v2 TLS 1.3 session (`PROTOCOL.md` §5).
 #[allow(clippy::too_many_arguments)]
 async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
@@ -1310,6 +1488,7 @@ async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
     negotiated_chunk: usize,
     chunk_buf: &mut [u8],
     next_msg_id: &mut u32,
+    last_peer_msg_id: &mut u32,
     ctx: &V2ServerContext,
 ) {
     let mut alloc_id = || {
@@ -1364,6 +1543,29 @@ async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
     let trust = policy.verify_trusted_identity(&peer_hello.device_id, Some(auth_fp));
     let peer_revoked = matches!(trust, TrustCheckResult::FingerprintMismatch { .. });
 
+    // Enforce active transfer concurrency permit identically to new transfers (R5 / F6).
+    let _active_transfer_permit = match ctx.limits.try_acquire_active_transfer() {
+        Some(p) => p,
+        None => {
+            let reject = ResumeRejectV2 {
+                transfer_id: req.transfer_id,
+                file_index: req.file_index,
+                error_code: ErrorCode::ReceiverUnavailable.as_u16(),
+                reason: "Receiver has reached maximum concurrent transfers.".to_string(),
+            };
+            let _ = write_v2_json(
+                stream,
+                MsgType::ResumeReject,
+                FLAG_END_STREAM,
+                stream_id,
+                alloc_id(),
+                &reject,
+            )
+            .await;
+            return;
+        }
+    };
+
     // Acquire exclusive resume lock (prevents simultaneous resume race -> E5004).
     let _resume_lock = match ctx.resume_store.acquire_resume_lock(&key) {
         Ok(l) => l,
@@ -1387,13 +1589,14 @@ async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
-    let verified = match ctx.resume_store.validate_and_hash_partial(
+    let verified = match ctx.resume_store.validate_and_hash_partial_in_root(
         &key,
         &req.resume_token,
         &req.manifest_sha256,
         req.file_index,
         req.expected_size_bytes,
         peer_revoked,
+        &policy.receive_folder,
     ) {
         Ok(v) => v,
         Err(err) => {
@@ -1416,7 +1619,38 @@ async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
 
+    // Atomically reserve disk space ONLY for remaining unwritten bytes (avoid double-counting prefix — R5).
+    let remaining_bytes = verified
+        .file_entry
+        .expected_size
+        .saturating_sub(verified.resume_offset);
+    let _disk_guard = match ctx
+        .limits
+        .try_reserve_disk_space(&verified.record.save_dir, remaining_bytes)
+    {
+        Ok(g) => g,
+        Err(err) => {
+            let reject = ResumeRejectV2 {
+                transfer_id: req.transfer_id,
+                file_index: req.file_index,
+                error_code: ErrorCode::InsufficientStorage.as_u16(),
+                reason: err.to_string(),
+            };
+            let _ = write_v2_json(
+                stream,
+                MsgType::ResumeReject,
+                FLAG_END_STREAM,
+                stream_id,
+                alloc_id(),
+                &reject,
+            )
+            .await;
+            return;
+        }
+    };
+
     // Send RESUME_ACCEPT with exact resume_offset and verified prefix_sha256.
+    let accept_msg_id = alloc_id();
     let accept = ResumeAcceptV2 {
         transfer_id: req.transfer_id.clone(),
         file_index: req.file_index,
@@ -1426,7 +1660,7 @@ async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
     };
     if timeout(
         STREAM_IO_TIMEOUT,
-        write_v2_json(stream, MsgType::ResumeAccept, 0, stream_id, alloc_id(), &accept),
+        write_v2_json(stream, MsgType::ResumeAccept, 0, stream_id, accept_msg_id, &accept),
     )
     .await
     .is_err()
@@ -1445,6 +1679,11 @@ async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
         _ => return,
     };
 
+    if let Err(err) = check_monotonic_peer_msg_id(last_peer_msg_id, status_frame.header.msg_id) {
+        send_v2_error(stream, stream_id, alloc_id(), &err).await;
+        return;
+    }
+
     let V2FrameBody::ResumeStatus(status) = status_frame.body else {
         let err = FerrashError::new(
             ErrorCode::UnexpectedMessage,
@@ -1454,13 +1693,28 @@ async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
         return;
     };
 
+    // Compatible R10 check: if peer sends `in_reply_to`, it MUST match our `RESUME_ACCEPT` msg_id.
+    if let Some(reply_to) = status.in_reply_to {
+        if reply_to != accept_msg_id {
+            let err = FerrashError::new(
+                ErrorCode::UnexpectedMessage,
+                "RESUME_STATUS in_reply_to does not match RESUME_ACCEPT msg_id.",
+            );
+            send_v2_error(stream, stream_id, alloc_id(), &err).await;
+            return;
+        }
+    }
+
     if status.transfer_id != req.transfer_id
         || status.file_index != req.file_index
         || !status.prefix_matched
         || status.resume_offset != verified.resume_offset
     {
         // Source file changed or partial file corrupted -> discard stale partial safely!
-        let _ = std::fs::remove_file(&verified.file_entry.temp_part_path);
+        crate::network::resume::safe_delete_temp_part(
+            &policy.receive_folder,
+            &verified.file_entry.temp_part_path,
+        );
         ctx.resume_store.discard_session(&key, true);
         let reject = ResumeRejectV2 {
             transfer_id: req.transfer_id,
@@ -1495,7 +1749,22 @@ async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
         size_bytes: verified.file_entry.expected_size,
         relative_path: verified.file_entry.relative_path.clone(),
     };
-    let total_bytes: u64 = verified.record.files.iter().map(|f| f.expected_size).sum();
+    let total_bytes: u64 = match verified
+        .record
+        .files
+        .iter()
+        .try_fold(0u64, |acc, f| acc.checked_add(f.expected_size))
+    {
+        Some(total) => total,
+        None => {
+            let err = FerrashError::new(
+                ErrorCode::ResumeManifestMismatch,
+                "Resumed transfer total size overflow.",
+            );
+            send_v2_error(stream, stream_id, alloc_id(), &err).await;
+            return;
+        }
+    };
     let total_files = verified.record.files.len();
     let summary_name = verified.file_entry.name.clone();
     let mut tracker = SpeedTracker::start();
@@ -1521,6 +1790,7 @@ async fn handle_v2_incoming_resume<S: AsyncRead + AsyncWrite + Unpin>(
         &mut tracker,
         &mut overall_received,
         next_msg_id,
+        last_peer_msg_id,
         &ctx.transfer_event_tx,
         &ctx.repaint_ctx,
     )
@@ -1657,6 +1927,7 @@ async fn receive_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
     tracker: &mut SpeedTracker,
     overall_received: &mut u64,
     next_msg_id: &mut u32,
+    last_peer_msg_id: &mut u32,
     event_tx: &mpsc::UnboundedSender<TransferEvent>,
     repaint_ctx: &Option<egui::Context>,
 ) -> FileReceiveOutcome {
@@ -1678,6 +1949,11 @@ async fn receive_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
         }
         WaitOutcome::Error(err) => return FileReceiveOutcome::Interrupted { error: err },
     };
+
+    if let Err(err) = check_monotonic_peer_msg_id(last_peer_msg_id, start_frame.header.msg_id) {
+        send_v2_error(stream, stream_id, alloc_id(), &err).await;
+        return FileReceiveOutcome::FatalFailed { error: err };
+    }
 
     match start_frame.body {
         V2FrameBody::FileStart(fs) => {
@@ -1743,22 +2019,11 @@ async fn receive_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
 
-    // 3. Open partial file (truncate on fresh start, seek+append on resume) with 256 KiB BufWriter
+    // 3. Open partial file safely: create_new(O_EXCL) on fresh start, no symlink/reparse follow on fresh or resume (F3).
     let std_file = if expected_start_offset == 0 {
-        std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(part_path)
+        open_fresh_part_file(save_dir, part_path)
     } else {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(part_path)
-            .and_then(|mut f| {
-                f.seek(SeekFrom::Start(expected_start_offset))?;
-                f.set_len(expected_start_offset)?;
-                Ok(f)
-            })
+        open_resume_part_file(save_dir, part_path, expected_start_offset)
     };
 
     let mut file_writer = match std_file {
@@ -1776,16 +2041,33 @@ async fn receive_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
     let mut file_offset: u64 = expected_start_offset;
     let mut uncredited_bytes: u32 = 0;
     let replenish_threshold: u32 = INITIAL_CREDIT_WINDOW / 2;
+    // Progress-based watchdog preventing slow-drip pinning and infinite Ping loops (F9).
+    let mut progress_window_start = tokio::time::Instant::now();
+    let mut bytes_in_window: u64 = 0;
+    let mut consecutive_non_data: usize = 0;
 
     let expected_sha256: String;
     loop {
-        match wait_v2_frame(stream, chunk_buf, negotiated_chunk, cancel_rx).await {
-            WaitOutcome::Frame(frame) => match frame.body {
+        let now = tokio::time::Instant::now();
+        let frame_deadline = if file_offset < entry.size_bytes {
+            (progress_window_start + TRANSFER_PROGRESS_WINDOW).min(now + STREAM_IO_TIMEOUT)
+        } else {
+            now + STREAM_IO_TIMEOUT
+        };
+        match wait_v2_frame_until(stream, chunk_buf, negotiated_chunk, cancel_rx, frame_deadline).await {
+            WaitOutcome::Frame(frame) => {
+                if let Err(err) = check_monotonic_peer_msg_id(last_peer_msg_id, frame.header.msg_id) {
+                    let _ = file_writer.flush();
+                    send_v2_error(stream, stream_id, alloc_id(), &err).await;
+                    return FileReceiveOutcome::FatalFailed { error: err };
+                }
+                match frame.body {
                 V2FrameBody::FileChunk {
                     file_index,
                     byte_offset,
                     data_len,
                 } => {
+                    consecutive_non_data = 0;
                     if file_index != entry.index || byte_offset != file_offset {
                         let err = FerrashError::new(
                             ErrorCode::MalformedFrame,
@@ -1821,6 +2103,21 @@ async fn receive_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
                     file_offset = next_offset;
                     *overall_received = overall_received.saturating_add(data_len as u64);
                     uncredited_bytes = uncredited_bytes.saturating_add(data_len as u32);
+                    bytes_in_window = bytes_in_window.saturating_add(data_len as u64);
+                    if bytes_in_window >= MIN_PROGRESS_BYTES_PER_WINDOW {
+                        progress_window_start = tokio::time::Instant::now();
+                        bytes_in_window = 0;
+                    } else if progress_window_start.elapsed() >= TRANSFER_PROGRESS_WINDOW
+                        && file_offset < entry.size_bytes
+                    {
+                        let _ = file_writer.flush();
+                        let ferr = FerrashError::new(
+                            ErrorCode::TransferInterrupted,
+                            "Transfer stalled below minimum progress rate.",
+                        );
+                        send_v2_error(stream, stream_id, alloc_id(), &ferr).await;
+                        return FileReceiveOutcome::Interrupted { error: ferr };
+                    }
 
                     if uncredited_bytes >= replenish_threshold {
                         if let Err(err) = file_writer.flush() {
@@ -1882,6 +2179,20 @@ async fn receive_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
                     };
                 }
                 V2FrameBody::Ping(data) => {
+                    consecutive_non_data += 1;
+                    if consecutive_non_data > MAX_CONSECUTIVE_NON_DATA_FRAMES
+                        || (progress_window_start.elapsed() >= TRANSFER_PROGRESS_WINDOW
+                            && bytes_in_window < MIN_PROGRESS_BYTES_PER_WINDOW
+                            && file_offset < entry.size_bytes)
+                    {
+                        let _ = file_writer.flush();
+                        let err = FerrashError::new(
+                            ErrorCode::TransferInterrupted,
+                            "Too many non-data frames without transfer progress.",
+                        );
+                        send_v2_error(stream, stream_id, alloc_id(), &err).await;
+                        return FileReceiveOutcome::Interrupted { error: err };
+                    }
                     let _ = write_v2_ping_pong(stream, true, alloc_id(), &data).await;
                 }
                 _ => {
@@ -1892,7 +2203,8 @@ async fn receive_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
                     send_v2_error(stream, stream_id, alloc_id(), &err).await;
                     return FileReceiveOutcome::FatalFailed { error: err };
                 }
-            },
+                }
+            }
             WaitOutcome::Cancelled => {
                 let _ = file_writer.flush();
                 send_v2_cancel(
@@ -1967,9 +2279,9 @@ async fn receive_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
         };
     }
 
-    // 5. Safe atomic commit via TempFileGuard-equivalent atomic_commit_file (MoveFileExW on Windows).
+    // 5. Re-validate containment, symlinks/junctions, and conflict policy right before atomic commit (F3).
     let allow_replace = conflict_resolution == ConflictResolution::Replace;
-    if let Err(err) = crate::storage::win_security::atomic_commit_file(part_path, &destination, allow_replace) {
+    if let Err(err) = safe_commit_part_file(save_dir, part_path, &destination, allow_replace) {
         let _ = std::fs::remove_file(part_path);
         let fail_ack = FileVerifiedV2 {
             transfer_id: transfer_id.to_string(),
@@ -2250,9 +2562,10 @@ pub async fn run_v2_send_transfer_with_store(
         max_chunk_bytes: MAX_CHUNK_BYTES as u32,
         capabilities: V2_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
     };
+    let hello_msg_id = alloc_id();
     if let Err(ferr) = timeout(
         HANDSHAKE_TIMEOUT,
-        write_v2_json(&mut tls, MsgType::SessionHello, 0, 0, alloc_id(), &hello),
+        write_v2_json(&mut tls, MsgType::SessionHello, 0, 0, hello_msg_id, &hello),
     )
     .await
     .map_err(|_| FerrashError::new(ErrorCode::TransferInterrupted, "SESSION_HELLO timeout"))
@@ -2283,8 +2596,24 @@ pub async fn run_v2_send_transfer_with_store(
         }
     };
 
+    let mut last_server_msg_id: u32 = 0;
+    if let Err(ferr) = check_monotonic_peer_msg_id(&mut last_server_msg_id, ack_frame.header.msg_id) {
+        graceful_tls_shutdown(&mut tls).await;
+        let _ = sm.transition(V2TransferState::Failed);
+        return V2SendOutcome { final_state: sm.state(), transfer_id, negotiated_chunk_bytes: DEFAULT_CHUNK_BYTES, resume_handle: None, error: Some(ferr) };
+    }
+
     let negotiated_chunk = match ack_frame.body {
         V2FrameBody::SessionAck(ack) => {
+            if ack.in_reply_to != hello_msg_id {
+                let ferr = FerrashError::new(
+                    ErrorCode::UnexpectedMessage,
+                    "SESSION_ACK in_reply_to does not match SESSION_HELLO msg_id.",
+                );
+                graceful_tls_shutdown(&mut tls).await;
+                let _ = sm.transition(V2TransferState::Failed);
+                return V2SendOutcome { final_state: sm.state(), transfer_id, negotiated_chunk_bytes: DEFAULT_CHUNK_BYTES, resume_handle: None, error: Some(ferr) };
+            }
             if !ack.accepted {
                 let code = ack
                     .error_code
@@ -2391,23 +2720,31 @@ pub async fn run_v2_send_transfer_with_store(
         }
         res = timeout(APPROVAL_WAIT_TIMEOUT, read_v2_frame_into(&mut tls, &mut read_buf, negotiated_chunk)) => {
             match res {
-                Ok(Ok(frame)) => match frame.body {
-                    V2FrameBody::TransferDecision(d) => d,
-                    V2FrameBody::Error(e) => {
-                        let code = ErrorCode::from_u16(e.error_code).unwrap_or(ErrorCode::MalformedFrame);
-                        let ferr = FerrashError::new(code, e.message);
+                Ok(Ok(frame)) => {
+                    if let Err(ferr) = check_monotonic_peer_msg_id(&mut last_server_msg_id, frame.header.msg_id) {
                         graceful_tls_shutdown(&mut tls).await;
                         let _ = sm.transition(V2TransferState::Failed);
                         emit_v2_failed(&event_tx, &repaint_ctx, TransferDirection::Sent, &transfer_id, &target_name, &summary_name, total_bytes, ferr.to_string());
                         return V2SendOutcome { final_state: sm.state(), transfer_id, negotiated_chunk_bytes: negotiated_chunk, resume_handle: None, error: Some(ferr) };
                     }
-                    _ => {
-                        let ferr = FerrashError::new(ErrorCode::UnexpectedMessage, "Expected TRANSFER_DECISION");
-                        graceful_tls_shutdown(&mut tls).await;
-                        let _ = sm.transition(V2TransferState::Failed);
-                        return V2SendOutcome { final_state: sm.state(), transfer_id, negotiated_chunk_bytes: negotiated_chunk, resume_handle: None, error: Some(ferr) };
+                    match frame.body {
+                        V2FrameBody::TransferDecision(d) => d,
+                        V2FrameBody::Error(e) => {
+                            let code = ErrorCode::from_u16(e.error_code).unwrap_or(ErrorCode::MalformedFrame);
+                            let ferr = FerrashError::new(code, e.message);
+                            graceful_tls_shutdown(&mut tls).await;
+                            let _ = sm.transition(V2TransferState::Failed);
+                            emit_v2_failed(&event_tx, &repaint_ctx, TransferDirection::Sent, &transfer_id, &target_name, &summary_name, total_bytes, ferr.to_string());
+                            return V2SendOutcome { final_state: sm.state(), transfer_id, negotiated_chunk_bytes: negotiated_chunk, resume_handle: None, error: Some(ferr) };
+                        }
+                        _ => {
+                            let ferr = FerrashError::new(ErrorCode::UnexpectedMessage, "Expected TRANSFER_DECISION");
+                            graceful_tls_shutdown(&mut tls).await;
+                            let _ = sm.transition(V2TransferState::Failed);
+                            return V2SendOutcome { final_state: sm.state(), transfer_id, negotiated_chunk_bytes: negotiated_chunk, resume_handle: None, error: Some(ferr) };
+                        }
                     }
-                },
+                }
                 Ok(Err(ferr)) => {
                     graceful_tls_shutdown(&mut tls).await;
                     let _ = sm.transition(V2TransferState::Failed);
@@ -2528,6 +2865,7 @@ pub async fn run_v2_send_transfer_with_store(
             &mut tracker,
             &mut overall_sent,
             &mut next_msg_id,
+            &mut last_server_msg_id,
             &event_tx,
             &repaint_ctx,
         )
@@ -2610,7 +2948,10 @@ pub async fn run_v2_send_transfer_with_store(
     )
     .await
     {
-        Ok(Ok(f)) => matches!(f.body, V2FrameBody::TransferCompleteAck(a) if a.ok),
+        Ok(Ok(f)) => {
+            check_monotonic_peer_msg_id(&mut last_server_msg_id, f.header.msg_id).is_ok()
+                && matches!(f.body, V2FrameBody::TransferCompleteAck(a) if a.ok)
+        }
         _ => false,
     };
 
@@ -2677,7 +3018,10 @@ pub async fn run_v2_resume_file(
         return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: DEFAULT_CHUNK_BYTES, resume_handle: None, error: Some(ferr) };
     };
 
-    let total_bytes: u64 = handle.files.iter().map(|(_, e)| e.size_bytes).sum();
+    let total_bytes: u64 = handle
+        .files
+        .iter()
+        .fold(0u64, |acc, (_, e)| acc.saturating_add(e.size_bytes));
     let summary_name = entry.name.clone();
 
     match std::fs::metadata(&selected.path) {
@@ -2817,23 +3161,37 @@ pub async fn run_v2_resume_file(
         max_chunk_bytes: MAX_CHUNK_BYTES as u32,
         capabilities: V2_CAPABILITIES.iter().map(|s| (*s).to_string()).collect(),
     };
-    let _ = write_v2_json(&mut tls, MsgType::SessionHello, 0, 0, alloc_id(), &hello).await;
+    let hello_msg_id = alloc_id();
+    let _ = write_v2_json(&mut tls, MsgType::SessionHello, 0, 0, hello_msg_id, &hello).await;
+    let mut last_server_msg_id: u32 = 0;
     let negotiated_chunk = match timeout(HANDSHAKE_TIMEOUT, read_v2_frame_into(&mut tls, &mut read_buf, DEFAULT_CHUNK_BYTES)).await {
-        Ok(Ok(f)) => match f.body {
-            V2FrameBody::SessionAck(ack) if ack.accepted => ack.negotiated_chunk_bytes as usize,
-            V2FrameBody::SessionAck(ack) => {
-                let code = ack.error_code.and_then(ErrorCode::from_u16).unwrap_or(ErrorCode::AuthFailed);
-                let ferr = FerrashError::new(code, ack.reason.unwrap_or_else(|| "Session rejected".into()));
-                graceful_tls_shutdown(&mut tls).await;
-                let _ = sm.transition(V2TransferState::Rejected);
-                return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: DEFAULT_CHUNK_BYTES, resume_handle: None, error: Some(ferr) };
-            }
-            _ => {
+        Ok(Ok(f)) => {
+            if let Err(ferr) = check_monotonic_peer_msg_id(&mut last_server_msg_id, f.header.msg_id) {
                 graceful_tls_shutdown(&mut tls).await;
                 let _ = sm.transition(V2TransferState::Failed);
-                return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: DEFAULT_CHUNK_BYTES, resume_handle: None, error: Some(FerrashError::new(ErrorCode::UnexpectedMessage, "Expected SESSION_ACK")) };
+                return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: DEFAULT_CHUNK_BYTES, resume_handle: None, error: Some(ferr) };
             }
-        },
+            match f.body {
+                V2FrameBody::SessionAck(ack) if ack.in_reply_to != hello_msg_id => {
+                    graceful_tls_shutdown(&mut tls).await;
+                    let _ = sm.transition(V2TransferState::Failed);
+                    return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: DEFAULT_CHUNK_BYTES, resume_handle: None, error: Some(FerrashError::new(ErrorCode::UnexpectedMessage, "SESSION_ACK in_reply_to mismatch")) };
+                }
+                V2FrameBody::SessionAck(ack) if ack.accepted => ack.negotiated_chunk_bytes as usize,
+                V2FrameBody::SessionAck(ack) => {
+                    let code = ack.error_code.and_then(ErrorCode::from_u16).unwrap_or(ErrorCode::AuthFailed);
+                    let ferr = FerrashError::new(code, ack.reason.unwrap_or_else(|| "Session rejected".into()));
+                    graceful_tls_shutdown(&mut tls).await;
+                    let _ = sm.transition(V2TransferState::Rejected);
+                    return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: DEFAULT_CHUNK_BYTES, resume_handle: None, error: Some(ferr) };
+                }
+                _ => {
+                    graceful_tls_shutdown(&mut tls).await;
+                    let _ = sm.transition(V2TransferState::Failed);
+                    return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: DEFAULT_CHUNK_BYTES, resume_handle: None, error: Some(FerrashError::new(ErrorCode::UnexpectedMessage, "Expected SESSION_ACK")) };
+                }
+            }
+        }
         _ => {
             graceful_tls_shutdown(&mut tls).await;
             let _ = sm.transition(V2TransferState::Failed);
@@ -2857,22 +3215,29 @@ pub async fn run_v2_resume_file(
     }
 
     // 2. Read RESUME_ACCEPT or RESUME_REJECT
-    let accept = match timeout(STREAM_IO_TIMEOUT, read_v2_frame_into(&mut tls, &mut read_buf, negotiated_chunk)).await {
-        Ok(Ok(f)) => match f.body {
-            V2FrameBody::ResumeAccept(a) => a,
-            V2FrameBody::ResumeReject(r) => {
-                let code = ErrorCode::from_u16(r.error_code).unwrap_or(ErrorCode::ResumeTokenInvalid);
-                let ferr = FerrashError::new(code, r.reason);
-                graceful_tls_shutdown(&mut tls).await;
-                let _ = sm.transition(V2TransferState::Rejected);
-                return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: negotiated_chunk, resume_handle: None, error: Some(ferr) };
-            }
-            _ => {
+    let (accept, accept_msg_id) = match timeout(STREAM_IO_TIMEOUT, read_v2_frame_into(&mut tls, &mut read_buf, negotiated_chunk)).await {
+        Ok(Ok(f)) => {
+            if let Err(ferr) = check_monotonic_peer_msg_id(&mut last_server_msg_id, f.header.msg_id) {
                 graceful_tls_shutdown(&mut tls).await;
                 let _ = sm.transition(V2TransferState::Failed);
-                return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: negotiated_chunk, resume_handle: None, error: Some(FerrashError::new(ErrorCode::UnexpectedMessage, "Expected RESUME_ACCEPT or RESUME_REJECT")) };
+                return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: negotiated_chunk, resume_handle: None, error: Some(ferr) };
             }
-        },
+            match f.body {
+                V2FrameBody::ResumeAccept(a) => (a, f.header.msg_id),
+                V2FrameBody::ResumeReject(r) => {
+                    let code = ErrorCode::from_u16(r.error_code).unwrap_or(ErrorCode::ResumeTokenInvalid);
+                    let ferr = FerrashError::new(code, r.reason);
+                    graceful_tls_shutdown(&mut tls).await;
+                    let _ = sm.transition(V2TransferState::Rejected);
+                    return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: negotiated_chunk, resume_handle: None, error: Some(ferr) };
+                }
+                _ => {
+                    graceful_tls_shutdown(&mut tls).await;
+                    let _ = sm.transition(V2TransferState::Failed);
+                    return V2SendOutcome { final_state: sm.state(), transfer_id: handle.transfer_id.clone(), negotiated_chunk_bytes: negotiated_chunk, resume_handle: None, error: Some(FerrashError::new(ErrorCode::UnexpectedMessage, "Expected RESUME_ACCEPT or RESUME_REJECT")) };
+                }
+            }
+        }
         _ => {
             graceful_tls_shutdown(&mut tls).await;
             let _ = sm.transition(V2TransferState::Failed);
@@ -2903,6 +3268,7 @@ pub async fn run_v2_resume_file(
         file_index,
         prefix_matched,
         resume_offset: accept.resume_offset,
+        in_reply_to: Some(accept_msg_id),
     };
     let _ = write_v2_json(&mut tls, MsgType::ResumeStatus, 0, stream_id, alloc_id(), &status).await;
 
@@ -2928,7 +3294,10 @@ pub async fn run_v2_resume_file(
     let mut credit_remaining = accept.initial_window_bytes;
     let mut coalesced_buf = vec![0u8; FRAME_HEADER_LEN + CHUNK_SUBHEADER_LEN + negotiated_chunk];
     let mut tracker = SpeedTracker::start();
-    let total_bytes: u64 = handle.files.iter().map(|(_, e)| e.size_bytes).sum();
+    let total_bytes: u64 = handle
+        .files
+        .iter()
+        .fold(0u64, |acc, (_, e)| acc.saturating_add(e.size_bytes));
     let mut overall_sent = accept.resume_offset;
 
     match send_single_v2_file(
@@ -2950,6 +3319,7 @@ pub async fn run_v2_resume_file(
         &mut tracker,
         &mut overall_sent,
         &mut next_msg_id,
+        &mut last_server_msg_id,
         &event_tx,
         &repaint_ctx,
     )
@@ -2962,7 +3332,10 @@ pub async fn run_v2_resume_file(
             )
             .await
             {
-                Ok(Ok(f)) => matches!(f.body, V2FrameBody::ResumeComplete(c) if c.ok),
+                Ok(Ok(f)) => {
+                    check_monotonic_peer_msg_id(&mut last_server_msg_id, f.header.msg_id).is_ok()
+                        && matches!(f.body, V2FrameBody::ResumeComplete(c) if c.ok)
+                }
                 _ => false,
             };
             graceful_tls_shutdown(&mut tls).await;
@@ -3089,6 +3462,7 @@ async fn send_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
     tracker: &mut SpeedTracker,
     overall_sent: &mut u64,
     next_msg_id: &mut u32,
+    last_server_msg_id: &mut u32,
     event_tx: &mpsc::UnboundedSender<TransferEvent>,
     repaint_ctx: &Option<egui::Context>,
 ) -> Result<String, SendFileAbort> {
@@ -3158,31 +3532,73 @@ async fn send_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
             return Err(SendFileAbort::Failed(ferr));
         }
 
-        // Credit-based flow control: wait for WINDOW_UPDATE before exceeding receiver credit.
-        while (*credit_remaining as usize) < n {
-            // Flush any buffered stream bytes so receiver receives all chunks needed to replenish credit.
-            let _ = timeout(STREAM_IO_TIMEOUT, stream.flush()).await;
-            match wait_v2_frame(stream, read_buf, negotiated_chunk, cancel_rx).await {
-                WaitOutcome::Frame(f) => match f.body {
-                    V2FrameBody::WindowUpdate { credit_bytes } => {
-                        *credit_remaining = credit_remaining
-                            .saturating_add(credit_bytes)
-                            .min(MAX_CREDIT_WINDOW);
+        // Credit-based flow control with absolute deadline & tiny/zero-credit guard (F9).
+        if (*credit_remaining as usize) < n {
+            let credit_deadline = tokio::time::Instant::now() + WINDOW_WAIT_DEADLINE;
+            let mut tiny_credits: usize = 0;
+            let mut unexpected_frames: usize = 0;
+            while (*credit_remaining as usize) < n {
+                // Flush any buffered stream bytes so receiver receives all chunks needed to replenish credit.
+                let _ = timeout(STREAM_IO_TIMEOUT, stream.flush()).await;
+                match wait_v2_frame_until(stream, read_buf, negotiated_chunk, cancel_rx, credit_deadline).await {
+                    WaitOutcome::Frame(f) => {
+                        if let Err(ferr) = check_monotonic_peer_msg_id(last_server_msg_id, f.header.msg_id) {
+                            send_v2_error(stream, stream_id, alloc_id(), &ferr).await;
+                            return Err(SendFileAbort::Failed(ferr));
+                        }
+                        match f.body {
+                        V2FrameBody::WindowUpdate { credit_bytes } => {
+                            if credit_bytes == 0 {
+                                let ferr = FerrashError::new(
+                                    ErrorCode::MalformedFrame,
+                                    "Received zero-byte WINDOW_UPDATE credit.",
+                                );
+                                send_v2_error(stream, stream_id, alloc_id(), &ferr).await;
+                                return Err(SendFileAbort::Failed(ferr));
+                            }
+                            if credit_bytes < MIN_USEFUL_WINDOW_CREDIT {
+                                tiny_credits += 1;
+                                if tiny_credits >= MAX_CONSECUTIVE_TINY_CREDITS {
+                                    let ferr = FerrashError::new(
+                                        ErrorCode::TransferInterrupted,
+                                        "Peer sent excessive tiny WINDOW_UPDATE credits.",
+                                    );
+                                    send_v2_error(stream, stream_id, alloc_id(), &ferr).await;
+                                    return Err(SendFileAbort::Interrupted(ferr));
+                                }
+                            } else {
+                                tiny_credits = 0;
+                            }
+                            *credit_remaining = credit_remaining
+                                .saturating_add(credit_bytes)
+                                .min(MAX_CREDIT_WINDOW);
+                        }
+                        V2FrameBody::TransferCancel(c) => {
+                            return Err(SendFileAbort::Cancelled(c.reason));
+                        }
+                        V2FrameBody::Error(e) => {
+                            let code = ErrorCode::from_u16(e.error_code).unwrap_or(ErrorCode::MalformedFrame);
+                            return Err(SendFileAbort::Failed(FerrashError::new(code, e.message)));
+                        }
+                        _ => {
+                            unexpected_frames += 1;
+                            if unexpected_frames >= MAX_CONSECUTIVE_NON_DATA_FRAMES {
+                                let ferr = FerrashError::new(
+                                    ErrorCode::UnexpectedMessage,
+                                    "Too many unexpected frames while waiting for WINDOW_UPDATE.",
+                                );
+                                send_v2_error(stream, stream_id, alloc_id(), &ferr).await;
+                                return Err(SendFileAbort::Failed(ferr));
+                            }
+                        }
+                        }
                     }
-                    V2FrameBody::TransferCancel(c) => {
-                        return Err(SendFileAbort::Cancelled(c.reason));
+                    WaitOutcome::Cancelled => {
+                        send_v2_cancel(stream, stream_id, alloc_id(), transfer_id, false, "Transfer cancelled by sender.").await;
+                        return Err(SendFileAbort::Cancelled("Transfer cancelled by sender.".to_string()));
                     }
-                    V2FrameBody::Error(e) => {
-                        let code = ErrorCode::from_u16(e.error_code).unwrap_or(ErrorCode::MalformedFrame);
-                        return Err(SendFileAbort::Failed(FerrashError::new(code, e.message)));
-                    }
-                    _ => {}
-                },
-                WaitOutcome::Cancelled => {
-                    send_v2_cancel(stream, stream_id, alloc_id(), transfer_id, false, "Transfer cancelled by sender.").await;
-                    return Err(SendFileAbort::Cancelled("Transfer cancelled by sender.".to_string()));
+                    WaitOutcome::Error(ferr) => return Err(SendFileAbort::Interrupted(ferr)),
                 }
-                WaitOutcome::Error(ferr) => return Err(SendFileAbort::Interrupted(ferr)),
             }
         }
 
@@ -3263,43 +3679,49 @@ async fn send_single_v2_file<S: AsyncRead + AsyncWrite + Unpin>(
     // Read frames until FILE_VERIFIED (draining any trailing WINDOW_UPDATEs cleanly).
     loop {
         match wait_v2_frame(stream, read_buf, negotiated_chunk, cancel_rx).await {
-            WaitOutcome::Frame(f) => match f.body {
-                V2FrameBody::WindowUpdate { credit_bytes } => {
-                    *credit_remaining = credit_remaining
-                        .saturating_add(credit_bytes)
-                        .min(MAX_CREDIT_WINDOW);
+            WaitOutcome::Frame(f) => {
+                if let Err(ferr) = check_monotonic_peer_msg_id(last_server_msg_id, f.header.msg_id) {
+                    send_v2_error(stream, stream_id, alloc_id(), &ferr).await;
+                    return Err(SendFileAbort::Failed(ferr));
                 }
-                V2FrameBody::FileVerified(v) => {
-                    if v.transfer_id != transfer_id || v.file_index != entry.index {
+                match f.body {
+                    V2FrameBody::WindowUpdate { credit_bytes } => {
+                        *credit_remaining = credit_remaining
+                            .saturating_add(credit_bytes)
+                            .min(MAX_CREDIT_WINDOW);
+                    }
+                    V2FrameBody::FileVerified(v) => {
+                        if v.transfer_id != transfer_id || v.file_index != entry.index {
+                            return Err(SendFileAbort::Failed(FerrashError::new(
+                                ErrorCode::UnexpectedMessage,
+                                "FILE_VERIFIED file_index mismatch.",
+                            )));
+                        }
+                        if v.ok {
+                            return Ok(sha256);
+                        }
+                        let code = v
+                            .error_code
+                            .and_then(ErrorCode::from_u16)
+                            .unwrap_or(ErrorCode::IntegrityMismatch);
                         return Err(SendFileAbort::Failed(FerrashError::new(
-                            ErrorCode::UnexpectedMessage,
-                            "FILE_VERIFIED file_index mismatch.",
+                            code,
+                            v.message.unwrap_or_else(|| "File verification failed.".to_string()),
                         )));
                     }
-                    if v.ok {
-                        return Ok(sha256);
+                    V2FrameBody::TransferCancel(c) => return Err(SendFileAbort::Cancelled(c.reason)),
+                    V2FrameBody::Error(e) => {
+                        let code = ErrorCode::from_u16(e.error_code).unwrap_or(ErrorCode::MalformedFrame);
+                        return Err(SendFileAbort::Failed(FerrashError::new(code, e.message)));
                     }
-                    let code = v
-                        .error_code
-                        .and_then(ErrorCode::from_u16)
-                        .unwrap_or(ErrorCode::IntegrityMismatch);
-                    return Err(SendFileAbort::Failed(FerrashError::new(
-                        code,
-                        v.message.unwrap_or_else(|| "File verification failed.".to_string()),
-                    )));
+                    _ => {
+                        return Err(SendFileAbort::Failed(FerrashError::new(
+                            ErrorCode::UnexpectedMessage,
+                            "Unexpected frame waiting for FILE_VERIFIED.",
+                        )));
+                    }
                 }
-                V2FrameBody::TransferCancel(c) => return Err(SendFileAbort::Cancelled(c.reason)),
-                V2FrameBody::Error(e) => {
-                    let code = ErrorCode::from_u16(e.error_code).unwrap_or(ErrorCode::MalformedFrame);
-                    return Err(SendFileAbort::Failed(FerrashError::new(code, e.message)));
-                }
-                _ => {
-                    return Err(SendFileAbort::Failed(FerrashError::new(
-                        ErrorCode::UnexpectedMessage,
-                        "Unexpected frame waiting for FILE_VERIFIED.",
-                    )));
-                }
-            },
+            }
             WaitOutcome::Cancelled => {
                 send_v2_cancel(stream, stream_id, alloc_id(), transfer_id, false, "Transfer cancelled by sender.").await;
                 return Err(SendFileAbort::Cancelled("Transfer cancelled by sender.".to_string()));
@@ -3413,6 +3835,12 @@ pub async fn connect_and_handshake_v2_or_v1(
 
         match ack_frame.body {
             V2FrameBody::SessionAck(ack) => {
+                if ack_frame.header.msg_id == 0 {
+                    return Err("Remote peer SESSION_ACK msg_id must be non-zero.".to_string());
+                }
+                if ack.in_reply_to != 1 {
+                    return Err("Remote peer SESSION_ACK in_reply_to mismatch.".to_string());
+                }
                 if !ack.accepted {
                     return Err(ack
                         .reason
@@ -3484,7 +3912,6 @@ pub async fn connect_and_handshake_v2_or_v1(
             protocol_version,
             accepted,
             reason,
-            cert_fingerprint,
             ..
         } => {
             if !accepted {
@@ -3506,7 +3933,7 @@ pub async fn connect_and_handshake_v2_or_v1(
                     is_manual,
                     mdns_fullname: None,
                     last_error: None,
-                    cert_fingerprint: captured_fp.get().or(cert_fingerprint),
+                    cert_fingerprint: captured_fp.get(),
                     receive_ready: true,
                 },
                 false,
@@ -3529,6 +3956,23 @@ async fn wait_v2_frame<S: AsyncRead + Unpin>(
     negotiated_chunk: usize,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> WaitOutcome {
+    wait_v2_frame_until(
+        stream,
+        chunk_buf,
+        negotiated_chunk,
+        cancel_rx,
+        tokio::time::Instant::now() + STREAM_IO_TIMEOUT,
+    )
+    .await
+}
+
+async fn wait_v2_frame_until<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    chunk_buf: &mut [u8],
+    negotiated_chunk: usize,
+    cancel_rx: &mut watch::Receiver<bool>,
+    deadline: tokio::time::Instant,
+) -> WaitOutcome {
     if *cancel_rx.borrow() {
         return WaitOutcome::Cancelled;
     }
@@ -3540,7 +3984,7 @@ async fn wait_v2_frame<S: AsyncRead + Unpin>(
                 WaitOutcome::Error(FerrashError::new(ErrorCode::TransferInterrupted, "Cancel channel closed"))
             }
         }
-        res = timeout(STREAM_IO_TIMEOUT, read_v2_frame_into(stream, chunk_buf, negotiated_chunk)) => {
+        res = tokio::time::timeout_at(deadline, read_v2_frame_into(stream, chunk_buf, negotiated_chunk)) => {
             match res {
                 Ok(Ok(f)) => WaitOutcome::Frame(f),
                 Ok(Err(e)) => WaitOutcome::Error(e),
@@ -3548,6 +3992,20 @@ async fn wait_v2_frame<S: AsyncRead + Unpin>(
             }
         }
     }
+}
+
+fn check_monotonic_peer_msg_id(last_msg_id: &mut u32, incoming_msg_id: u32) -> Result<(), FerrashError> {
+    if incoming_msg_id <= *last_msg_id {
+        return Err(FerrashError::new(
+            ErrorCode::MalformedFrame,
+            format!(
+                "Non-monotonic peer msg_id: expected > {}, got {}",
+                *last_msg_id, incoming_msg_id
+            ),
+        ));
+    }
+    *last_msg_id = incoming_msg_id;
+    Ok(())
 }
 
 async fn send_v2_reject<S: AsyncWrite + Unpin>(

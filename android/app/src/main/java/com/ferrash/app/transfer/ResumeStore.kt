@@ -1,9 +1,22 @@
 package com.ferrash.app.transfer
 
 import com.ferrash.app.domain.ConflictResolution
+import com.ferrash.app.domain.ProtocolConstants
 import com.ferrash.app.network.FerrashErrorCode
+import com.ferrash.app.network.FerrashProtocol
 import com.ferrash.app.network.FerrashProtocolV2Exception
 import com.ferrash.app.network.FerrashTls
+import com.ferrash.app.network.ProtocolV2Constants
+import com.ferrash.app.network.StrictJson
+import com.ferrash.app.network.StrictJson.strictArray
+import com.ferrash.app.network.StrictJson.strictInt
+import com.ferrash.app.network.StrictJson.strictLong
+import com.ferrash.app.network.StrictJson.strictOptArray
+import com.ferrash.app.network.StrictJson.strictOptBoolean
+import com.ferrash.app.network.StrictJson.strictOptLong
+import com.ferrash.app.network.StrictJson.strictOptString
+import com.ferrash.app.network.StrictJson.strictString
+import com.ferrash.app.network.StrictJson.strictStringList
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
@@ -11,6 +24,7 @@ import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.io.InputStream
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
@@ -109,7 +123,7 @@ class ResumeStore(
             while (sessions.size >= MAX_RESUMABLE_SESSIONS) {
                 val oldestKey = sessions.entries.minByOrNull { it.value.createdAtUnix }?.key ?: break
                 val evicted = sessions.remove(oldestKey)
-                evicted?.files?.forEach { runCatching { File(it.tempPartPath).delete() } }
+                evicted?.files?.forEach { safeDeletePartFile(it.tempPartPath) }
             }
 
             val now = currentUnixSeconds()
@@ -189,7 +203,7 @@ class ResumeStore(
 
             if (currentUnixSeconds() > found.expiresAtUnix) {
                 sessions.remove(key.asKeyString())
-                found.files.forEach { runCatching { File(it.tempPartPath).delete() } }
+                found.files.forEach { safeDeletePartFile(it.tempPartPath) }
                 persistLocked()
                 throw FerrashProtocolV2Exception(
                     FerrashErrorCode.RESUME_EXPIRED,
@@ -225,8 +239,14 @@ class ResumeStore(
             fileEntry = entry
         }
 
+        if (!validatePartPath(fileEntry.tempPartPath)) {
+            throw FerrashProtocolV2Exception(
+                FerrashErrorCode.RESUME_MANIFEST_MISMATCH,
+                "Persisted resume partial path failed containment validation."
+            )
+        }
         val partFile = File(fileEntry.tempPartPath)
-        if (!partFile.exists()) {
+        if (!partFile.exists() || !partFile.isFile) {
             throw FerrashProtocolV2Exception(
                 FerrashErrorCode.RESUME_PREFIX_MISMATCH,
                 "Partial file is missing on disk."
@@ -235,7 +255,7 @@ class ResumeStore(
         val resumeOffset = partFile.length()
         if (resumeOffset <= 0L || resumeOffset > expectedSizeBytes) {
             if (resumeOffset > expectedSizeBytes) {
-                runCatching { partFile.delete() }
+                safeDeletePartFile(fileEntry.tempPartPath)
             }
             throw FerrashProtocolV2Exception(
                 FerrashErrorCode.RESUME_PREFIX_MISMATCH,
@@ -301,7 +321,7 @@ class ResumeStore(
             val removed = sessions.remove(key.asKeyString())
             if (deletePartFiles) {
                 removed?.files?.filterNot { it.completed }?.forEach {
-                    runCatching { File(it.tempPartPath).delete() }
+                    safeDeletePartFile(it.tempPartPath)
                 }
             }
             persistLocked()
@@ -315,7 +335,7 @@ class ResumeStore(
             for (k in toRemove) {
                 val removed = sessions.remove(k)
                 removed?.files?.filterNot { it.completed }?.forEach {
-                    runCatching { File(it.tempPartPath).delete() }
+                    safeDeletePartFile(it.tempPartPath)
                 }
             }
             if (toRemove.isNotEmpty()) {
@@ -350,49 +370,103 @@ class ResumeStore(
         for (k in expiredKeys) {
             val removed = sessions.remove(k)
             removed?.files?.filterNot { it.completed }?.forEach {
-                runCatching { File(it.tempPartPath).delete() }
+                safeDeletePartFile(it.tempPartPath)
             }
         }
         return expiredKeys.isNotEmpty()
     }
 
+    /**
+     * Verifies that a persisted `.part` path resolves strictly inside `tempPartDir()`,
+     * matches the reserved `.ferrash-*.part` pattern, and is not a symlink (F10).
+     */
+    fun validatePartPath(rawPath: String): Boolean {
+        if (rawPath.isBlank()) return false
+        return runCatching {
+            val partDir = tempPartDir().canonicalFile
+            val file = File(rawPath)
+            if (!file.isAbsolute) return@runCatching false
+            if (!ProtocolConstants.isReservedFerrashTempName(file.name)) return@runCatching false
+            if (file.exists() && Files.isSymbolicLink(file.toPath())) return@runCatching false
+            val canonical = file.canonicalFile
+            val basePath = partDir.toPath().toAbsolutePath().normalize()
+            val targetPath = canonical.toPath().toAbsolutePath().normalize()
+            targetPath.parent == basePath && targetPath.startsWith(basePath)
+        }.getOrDefault(false)
+    }
+
+    private fun safeDeletePartFile(rawPath: String) {
+        if (!validatePartPath(rawPath)) return
+        runCatching {
+            val f = File(rawPath)
+            if (f.exists() && f.isFile && !Files.isSymbolicLink(f.toPath())) {
+                f.delete()
+            }
+        }
+    }
+
+    private fun validateLoadedSession(rec: ResumeSessionRecord): Boolean {
+        if (runCatching { FerrashProtocol.validateDeviceId(rec.transferId) }.isFailure) return false
+        if (rec.peerFingerprint.isBlank() || rec.peerFingerprint.length > 128) return false
+        if (runCatching { FerrashProtocol.validateSha256Hex(rec.resumeToken) }.isFailure) return false
+        if (runCatching { FerrashProtocol.validateSha256Hex(rec.manifestSha256) }.isFailure) return false
+        if (rec.createdAtUnix > rec.expiresAtUnix) return false
+        if (rec.files.isEmpty() || rec.files.size > ProtocolV2Constants.MAX_FILES_PER_TRANSFER_V2) return false
+        val seen = HashSet<Int>(rec.files.size)
+        var total = 0L
+        for (f in rec.files) {
+            if (f.fileIndex < 0 || !seen.add(f.fileIndex)) return false
+            if (!ProtocolConstants.isSafeFileName(f.name)) return false
+            if (f.relativePath != null && !ProtocolConstants.isSafeRelativePath(f.relativePath)) return false
+            if (f.expectedSize < 0L || f.expectedSize > ProtocolConstants.MAX_FILE_SIZE_BYTES) return false
+            if (Long.MAX_VALUE - total < f.expectedSize) return false
+            total += f.expectedSize
+            if (!validatePartPath(f.tempPartPath)) return false
+        }
+        return true
+    }
+
     private fun loadFromDisk() {
         if (!metaFile.exists()) return
         runCatching {
-            val root = JSONObject(metaFile.readText(Charsets.UTF_8))
-            val arr = root.optJSONArray("sessions") ?: return
+            val root = StrictJson.parseObject(metaFile.readText(Charsets.UTF_8))
+            val arr = root.strictOptArray("sessions") ?: return
             for (i in 0 until arr.length()) {
-                val obj = arr.getJSONObject(i)
-                val filesArr = obj.getJSONArray("files")
-                val files = ArrayList<ResumeFileEntry>(filesArr.length())
-                for (j in 0 until filesArr.length()) {
-                    val f = filesArr.getJSONObject(j)
-                    files.add(
-                        ResumeFileEntry(
-                            fileIndex = f.getInt("file_index"),
-                            name = f.getString("name"),
-                            relativePath = f.optString("relative_path", "").ifEmpty { null },
-                            expectedSize = f.getLong("expected_size"),
-                            tempPartPath = f.getString("temp_part_path"),
-                            completed = f.optBoolean("completed", false),
-                            savedLabel = f.optString("saved_label", "").ifEmpty { null },
-                            fileSha256 = f.optString("file_sha256", "").ifEmpty { null }
+                val rec = runCatching {
+                    val obj = arr.getJSONObject(i)
+                    val filesArr = obj.strictArray("files")
+                    val files = ArrayList<ResumeFileEntry>(filesArr.length())
+                    for (j in 0 until filesArr.length()) {
+                        val f = filesArr.getJSONObject(j)
+                        files.add(
+                            ResumeFileEntry(
+                                fileIndex = f.strictInt("file_index"),
+                                name = f.strictString("name"),
+                                relativePath = f.strictOptString("relative_path"),
+                                expectedSize = f.strictLong("expected_size"),
+                                tempPartPath = f.strictString("temp_part_path"),
+                                completed = f.strictOptBoolean("completed", false),
+                                savedLabel = f.strictOptString("saved_label"),
+                                fileSha256 = f.strictOptString("file_sha256")
+                            )
                         )
+                    }
+                    ResumeSessionRecord(
+                        peerFingerprint = obj.strictString("peer_fingerprint"),
+                        transferId = obj.strictString("transfer_id"),
+                        resumeToken = obj.strictString("resume_token"),
+                        manifestSha256 = obj.strictString("manifest_sha256"),
+                        conflictResolution = runCatching {
+                            ConflictResolution.valueOf(obj.strictOptString("conflict_resolution") ?: "RENAME")
+                        }.getOrDefault(ConflictResolution.RENAME),
+                        createdAtUnix = obj.strictLong("created_at_unix"),
+                        expiresAtUnix = obj.strictLong("expires_at_unix"),
+                        files = files
                     )
+                }.getOrNull() ?: continue
+                if (validateLoadedSession(rec)) {
+                    sessions[rec.compositeKey().asKeyString()] = rec
                 }
-                val rec = ResumeSessionRecord(
-                    peerFingerprint = obj.getString("peer_fingerprint"),
-                    transferId = obj.getString("transfer_id"),
-                    resumeToken = obj.getString("resume_token"),
-                    manifestSha256 = obj.getString("manifest_sha256"),
-                    conflictResolution = runCatching {
-                        ConflictResolution.valueOf(obj.optString("conflict_resolution", "RENAME"))
-                    }.getOrDefault(ConflictResolution.RENAME),
-                    createdAtUnix = obj.getLong("created_at_unix"),
-                    expiresAtUnix = obj.getLong("expires_at_unix"),
-                    files = files
-                )
-                sessions[rec.compositeKey().asKeyString()] = rec
             }
         }
     }
@@ -620,61 +694,79 @@ class OutboundResumeStore(
         recovered
     }
 
+    private fun validateLoadedOutbound(rec: PersistedOutboundResume): Boolean {
+        if (runCatching { FerrashProtocol.validateDeviceId(rec.transferId) }.isFailure) return false
+        if (runCatching { FerrashProtocol.validateSha256Hex(rec.resumeToken) }.isFailure) return false
+        if (runCatching { FerrashProtocol.validateSha256Hex(rec.manifestSha256) }.isFailure) return false
+        if (rec.targetHost.isBlank() || !ProtocolConstants.isValidPort(rec.targetPort)) return false
+        if (rec.createdAtUnix > rec.expiresAtUnix) return false
+        if (rec.files.isEmpty() || rec.files.size > ProtocolV2Constants.MAX_FILES_PER_TRANSFER_V2) return false
+        val seen = HashSet<Int>(rec.files.size)
+        var total = 0L
+        for (f in rec.files) {
+            if (f.fileIndex < 0 || !seen.add(f.fileIndex)) return false
+            if (!ProtocolConstants.isSafeFileName(f.name)) return false
+            if (f.relativePath != null && !ProtocolConstants.isSafeRelativePath(f.relativePath)) return false
+            if (f.expectedSize < 0L || f.expectedSize > ProtocolConstants.MAX_FILE_SIZE_BYTES) return false
+            if (Long.MAX_VALUE - total < f.expectedSize) return false
+            total += f.expectedSize
+        }
+        return rec.totalBytes == total && rec.transferredBytes in 0L..total
+    }
+
     private fun readAllLocked(): List<PersistedOutboundResume> {
         if (!metaFile.exists()) return emptyList()
         return runCatching {
-            val root = JSONObject(metaFile.readText(Charsets.UTF_8))
-            val arr = root.optJSONArray("outbound") ?: return emptyList()
+            val root = StrictJson.parseObject(metaFile.readText(Charsets.UTF_8))
+            val arr = root.strictOptArray("outbound") ?: return emptyList()
             buildList {
                 for (i in 0 until arr.length()) {
-                    val obj = arr.getJSONObject(i)
-                    val fArr = obj.getJSONArray("files")
-                    val files = buildList {
-                        for (j in 0 until fArr.length()) {
-                            val f = fArr.getJSONObject(j)
-                            add(
-                                PersistedOutboundFile(
-                                    fileIndex = f.getInt("file_index"),
-                                    sourceUriOrPath = f.getString("source"),
-                                    isContentUri = f.optBoolean("is_content_uri", false),
-                                    name = f.getString("name"),
-                                    relativePath = f.optString("relative_path", "").takeIf { it.isNotEmpty() },
-                                    expectedSize = f.getLong("expected_size"),
-                                    completed = f.optBoolean("completed", false)
+                    val rec = runCatching {
+                        val obj = arr.getJSONObject(i)
+                        val fArr = obj.strictArray("files")
+                        val files = buildList {
+                            for (j in 0 until fArr.length()) {
+                                val f = fArr.getJSONObject(j)
+                                add(
+                                    PersistedOutboundFile(
+                                        fileIndex = f.strictInt("file_index"),
+                                        sourceUriOrPath = f.strictString("source"),
+                                        isContentUri = f.strictOptBoolean("is_content_uri", false),
+                                        name = f.strictString("name"),
+                                        relativePath = f.strictOptString("relative_path"),
+                                        expectedSize = f.strictLong("expected_size"),
+                                        completed = f.strictOptBoolean("completed", false)
+                                    )
                                 )
-                            )
+                            }
                         }
-                    }
-                    val candsArr = obj.optJSONArray("candidate_ips")
-                    val cands = buildList {
-                        if (candsArr != null) {
-                            for (k in 0 until candsArr.length()) add(candsArr.getString(k))
-                        }
-                    }
-                    val st = runCatching {
-                        OutboundResumeStatus.valueOf(obj.optString("status", "INTERRUPTED"))
-                    }.getOrDefault(OutboundResumeStatus.INTERRUPTED)
-                    add(
+                        val cands = obj.strictStringList("candidate_ips")
+                        val st = runCatching {
+                            OutboundResumeStatus.valueOf(obj.strictOptString("status") ?: "INTERRUPTED")
+                        }.getOrDefault(OutboundResumeStatus.INTERRUPTED)
                         PersistedOutboundResume(
-                            transferId = obj.getString("transfer_id"),
-                            resumeToken = obj.getString("resume_token"),
-                            manifestSha256 = obj.getString("manifest_sha256"),
-                            targetDeviceId = obj.optString("target_device_id", "").takeIf { it.isNotEmpty() },
-                            targetHost = obj.getString("target_host"),
+                            transferId = obj.strictString("transfer_id"),
+                            resumeToken = obj.strictString("resume_token"),
+                            manifestSha256 = obj.strictString("manifest_sha256"),
+                            targetDeviceId = obj.strictOptString("target_device_id"),
+                            targetHost = obj.strictString("target_host"),
                             candidateIps = cands,
-                            targetPort = obj.getInt("target_port"),
-                            targetName = obj.getString("target_name"),
-                            expectedFingerprint = obj.optString("expected_fingerprint", "").takeIf { it.isNotEmpty() },
+                            targetPort = obj.strictInt("target_port"),
+                            targetName = obj.strictString("target_name"),
+                            expectedFingerprint = obj.strictOptString("expected_fingerprint"),
                             files = files,
-                            transferredBytes = obj.optLong("transferred_bytes", 0L),
-                            totalBytes = obj.getLong("total_bytes"),
+                            transferredBytes = obj.strictOptLong("transferred_bytes") ?: 0L,
+                            totalBytes = obj.strictLong("total_bytes"),
                             status = st,
-                            createdAtUnix = obj.optLong("created_at_unix", 0L),
-                            updatedAtUnix = obj.optLong("updated_at_unix", 0L),
-                            expiresAtUnix = obj.optLong("expires_at_unix", 0L),
-                            lastError = obj.optString("last_error", "").takeIf { it.isNotEmpty() }
+                            createdAtUnix = obj.strictOptLong("created_at_unix") ?: 0L,
+                            updatedAtUnix = obj.strictOptLong("updated_at_unix") ?: 0L,
+                            expiresAtUnix = obj.strictOptLong("expires_at_unix") ?: 0L,
+                            lastError = obj.strictOptString("last_error")
                         )
-                    )
+                    }.getOrNull() ?: continue
+                    if (validateLoadedOutbound(rec)) {
+                        add(rec)
+                    }
                 }
             }
         }.getOrDefault(emptyList())

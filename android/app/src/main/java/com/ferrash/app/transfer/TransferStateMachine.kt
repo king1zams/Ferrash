@@ -2,7 +2,7 @@ package com.ferrash.app.transfer
 
 /**
  * Explicit 17-state transfer lifecycle state machine synchronized with
- * `src/network/state_machine.rs` and `PROTOCOL_V2.md` §7.
+ * `src/network/state_machine.rs` and `PROTOCOL.md` §3–§6.
  */
 enum class V2TransferState {
     DISCOVERED,

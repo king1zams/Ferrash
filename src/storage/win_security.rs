@@ -93,8 +93,11 @@ pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-pub fn dpapi_protect(plaintext: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(plaintext.to_vec())
+pub fn dpapi_protect(_plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    Err(
+        "OS private-key encryption (Windows DPAPI) is unavailable on this platform; refusing plaintext fallback."
+            .to_string(),
+    )
 }
 
 /// Decrypts DPAPI-protected bytes previously produced by `dpapi_protect` for the current user.
@@ -178,8 +181,11 @@ pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 #[cfg(not(windows))]
-pub fn dpapi_unprotect(ciphertext: &[u8]) -> Result<Vec<u8>, String> {
-    Ok(ciphertext.to_vec())
+pub fn dpapi_unprotect(_ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    Err(
+        "OS private-key decryption (Windows DPAPI) is unavailable on this platform; refusing plaintext fallback."
+            .to_string(),
+    )
 }
 
 /// Applies restrictive owner-only ACLs (Windows protected DACL: Owner + SYSTEM full access;
@@ -366,9 +372,51 @@ pub fn available_disk_space(dir: &Path) -> io::Result<u64> {
     Ok(free_available)
 }
 
-#[cfg(not(windows))]
+#[cfg(unix)]
+pub fn available_disk_space(dir: &Path) -> io::Result<u64> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Directory path contains an interior NUL byte.",
+        )
+    })?;
+
+    // SAFETY: `libc::statvfs` is a POD C struct; zero-initializing and passing a valid
+    // NUL-terminated path pointer and mutable output pointer adheres to POSIX `statvfs(3)`.
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+
+    #[allow(clippy::unnecessary_cast)]
+    let avail_blocks = stat.f_bavail as u64;
+    #[allow(clippy::unnecessary_cast)]
+    let frag_size = stat.f_frsize as u64;
+    if frag_size == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "statvfs returned zero fragment size.",
+        ));
+    }
+
+    avail_blocks.checked_mul(frag_size).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Available disk space calculation overflowed u64.",
+        )
+    })
+}
+
+#[cfg(all(not(windows), not(unix)))]
 pub fn available_disk_space(_dir: &Path) -> io::Result<u64> {
-    Ok(u64::MAX)
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Disk space capacity query is not implemented on this platform.",
+    ))
 }
 
 /// Returns `true` if `path` is a symlink or Windows NTFS reparse point (junction/mount point).
@@ -393,5 +441,24 @@ pub fn is_reparse_point_or_symlink(path: &Path) -> bool {
 pub fn wipe_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         unsafe { std::ptr::write_volatile(b, 0) };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn r2_available_disk_space_succeeds_for_existing_dir_and_fails_closed_for_missing_dir() {
+        let dir = std::env::temp_dir();
+        let free = available_disk_space(&dir)
+            .expect("available_disk_space must succeed on existing temp directory");
+        assert!(free > 0, "expected non-zero free disk space, got {free}");
+
+        let nonexistent = dir.join(format!("ferrash-nonexistent-dir-{}", uuid::Uuid::new_v4()));
+        assert!(
+            available_disk_space(&nonexistent).is_err(),
+            "available_disk_space must fail closed for a non-existent path"
+        );
     }
 }

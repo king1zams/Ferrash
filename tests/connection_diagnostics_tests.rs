@@ -45,11 +45,7 @@ fn test_local_identity(id: &str, name: &str, port: u16, ready: bool) -> LocalIde
 }
 
 fn ephemeral_tls_identity(id: &str) -> TlsIdentity {
-    let dir = std::env::temp_dir().join(format!("ferrash-diag-tls-{id}-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let res = TlsIdentity::load_or_generate(id, &dir).unwrap();
-    let _ = std::fs::remove_dir_all(&dir);
-    res
+    TlsIdentity::generate(id).unwrap()
 }
 
 // 1. Device not discovered

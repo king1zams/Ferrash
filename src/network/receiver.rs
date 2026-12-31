@@ -6,7 +6,7 @@ use crate::models::device::DeviceType;
 use crate::models::transfer::{IncomingTransferRequest, TransferDirection, TransferStatus};
 use crate::network::protocol::{
     read_wire_frame, read_wire_frame_into, write_frame, ProtocolMessage, TransferFileMeta,
-    WireFrame, WireFrameRef, CHUNK_SIZE,
+    WireFrame, WireFrameRef, CHUNK_SIZE, MAX_FILE_SIZE_BYTES,
 };
 use crate::network::sender::{APPROVAL_WAIT_TIMEOUT, STREAM_IO_TIMEOUT};
 use crate::network::tls::format_short_fingerprint;
@@ -14,10 +14,11 @@ use crate::network::transfer::{
     digest_to_hex, summarize_file_names, IncomingApproval, IncomingOfferHandle, SpeedTracker,
     TransferEvent, TransferProgressUpdate,
 };
-use crate::network::v2_engine::{graceful_tls_shutdown, ReceivePolicy};
+use crate::network::v2_engine::{graceful_tls_shutdown, ConnectionLimits, ReceivePolicy};
 use crate::storage::file_manager::{
-    check_sufficient_disk_space, find_existing_conflicts_with_relpaths, resolve_safe_destination,
-    resolve_safe_subdirectory, ConflictResolution, TempFileGuard,
+    check_sufficient_disk_space, cleanup_empty_created_dirs, find_existing_conflicts_with_relpaths,
+    resolve_safe_destination, resolve_safe_subdirectory_tracking,
+    validate_manifest_paths_and_collisions, ConflictResolution, TempFileGuard,
 };
 use std::sync::Arc;
 use sha2::{Digest, Sha256};
@@ -76,11 +77,88 @@ pub async fn handle_incoming_transfer<S>(
 /// Legacy v1 incoming transfer handler with optional background `ReceivePolicy` (fixes V1-06, V1-07, V1-10, V1-11, V1-14).
 #[allow(clippy::too_many_arguments)]
 pub async fn handle_incoming_transfer_with_policy<S>(
+    stream: S,
+    offer: IncomingOfferPayload,
+    default_receive_dir: PathBuf,
+    receive_ready: bool,
+    policy: Option<Arc<ReceivePolicy>>,
+    cancel_rx: watch::Receiver<bool>,
+    event_tx: mpsc::UnboundedSender<TransferEvent>,
+    repaint_ctx: Option<egui::Context>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_incoming_transfer_with_policy_and_limits(
+        stream,
+        offer,
+        default_receive_dir,
+        receive_ready,
+        policy,
+        None,
+        cancel_rx,
+        event_tx,
+        repaint_ctx,
+    )
+    .await;
+}
+
+/// Watchdog configuration for legacy v1 streaming transfers (R6 — matches Protocol v2 F9 guarantees).
+#[derive(Debug, Clone, Copy)]
+pub struct V1WatchdogConfig {
+    pub progress_window: Duration,
+    pub min_bytes_per_window: u64,
+}
+
+impl Default for V1WatchdogConfig {
+    fn default() -> Self {
+        Self {
+            progress_window: Duration::from_secs(15),
+            min_bytes_per_window: 16 * 1024,
+        }
+    }
+}
+
+/// Legacy v1 incoming transfer handler enforcing `ConnectionLimits` (pending approval cap,
+/// active transfer concurrency cap, and atomic concurrent disk space reservations — F1, F4, F6).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_incoming_transfer_with_policy_and_limits<S>(
+    stream: S,
+    offer: IncomingOfferPayload,
+    default_receive_dir: PathBuf,
+    receive_ready: bool,
+    policy: Option<Arc<ReceivePolicy>>,
+    limits: Option<ConnectionLimits>,
+    cancel_rx: watch::Receiver<bool>,
+    event_tx: mpsc::UnboundedSender<TransferEvent>,
+    repaint_ctx: Option<egui::Context>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    handle_incoming_transfer_with_watchdog(
+        stream,
+        offer,
+        default_receive_dir,
+        receive_ready,
+        policy,
+        limits,
+        V1WatchdogConfig::default(),
+        cancel_rx,
+        event_tx,
+        repaint_ctx,
+    )
+    .await;
+}
+
+/// Legacy v1 incoming transfer handler with explicit streaming progress watchdog (R6).
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_incoming_transfer_with_watchdog<S>(
     mut stream: S,
     offer: IncomingOfferPayload,
     default_receive_dir: PathBuf,
     receive_ready: bool,
     policy: Option<Arc<ReceivePolicy>>,
+    limits: Option<ConnectionLimits>,
+    watchdog: V1WatchdogConfig,
     mut cancel_rx: watch::Receiver<bool>,
     event_tx: mpsc::UnboundedSender<TransferEvent>,
     repaint_ctx: Option<egui::Context>,
@@ -90,7 +168,57 @@ pub async fn handle_incoming_transfer_with_policy<S>(
     let file_names: Vec<String> = offer.files.iter().map(|f| f.name.clone()).collect();
     let summary_name = summarize_file_names(&file_names);
     let total_files = offer.files.len();
-    let total_bytes: u64 = offer.files.iter().map(|f| f.size_bytes).sum();
+
+    // Checked total size calculation (fixes F1 integer wrap / disk-check bypass).
+    let mut total_bytes: u64 = 0;
+    for f in &offer.files {
+        if f.size_bytes > MAX_FILE_SIZE_BYTES {
+            let reason = format!(
+                "File '{}' size {} exceeds maximum allowed ({MAX_FILE_SIZE_BYTES} bytes).",
+                f.name, f.size_bytes
+            );
+            let reject = ProtocolMessage::TransferDecision {
+                transfer_id: offer.transfer_id.clone(),
+                accepted: false,
+                reason: Some(reason.clone()),
+            };
+            let _ = timeout(Duration::from_secs(3), write_frame(&mut stream, &reject)).await;
+            graceful_tls_shutdown(&mut stream).await;
+            emit_failed(
+                &event_tx,
+                &repaint_ctx,
+                &offer.transfer_id,
+                &offer.sender_name,
+                &summary_name,
+                0,
+                reason,
+            );
+            return;
+        }
+        match total_bytes.checked_add(f.size_bytes) {
+            Some(sum) => total_bytes = sum,
+            None => {
+                let reason = "Total transfer size overflows 64-bit integer.".to_string();
+                let reject = ProtocolMessage::TransferDecision {
+                    transfer_id: offer.transfer_id.clone(),
+                    accepted: false,
+                    reason: Some(reason.clone()),
+                };
+                let _ = timeout(Duration::from_secs(3), write_frame(&mut stream, &reject)).await;
+                graceful_tls_shutdown(&mut stream).await;
+                emit_failed(
+                    &event_tx,
+                    &repaint_ctx,
+                    &offer.transfer_id,
+                    &offer.sender_name,
+                    &summary_name,
+                    0,
+                    reason,
+                );
+                return;
+            }
+        }
+    }
 
     let effective_ready = policy.as_ref().map(|p| p.receive_ready).unwrap_or(receive_ready);
     let effective_dir = policy
@@ -149,8 +277,14 @@ pub async fn handle_incoming_transfer_with_policy<S>(
         None
     };
 
-    // Disk space pre-check before approval
-    if let Err(err) = check_sufficient_disk_space(&effective_dir, total_bytes) {
+    let rel_entries: Vec<(String, Option<String>)> = offer
+        .files
+        .iter()
+        .map(|f| (f.name.clone(), f.relative_path.clone()))
+        .collect();
+
+    // Pre-approval manifest collision, Unicode normalization, file-vs-dir, and path length check (F12).
+    if let Err(err) = validate_manifest_paths_and_collisions(&effective_dir, &rel_entries) {
         let reject = ProtocolMessage::TransferDecision {
             transfer_id: offer.transfer_id.clone(),
             accepted: false,
@@ -170,22 +304,69 @@ pub async fn handle_incoming_transfer_with_policy<S>(
         return;
     }
 
-    let rel_entries: Vec<(String, Option<String>)> = offer
-        .files
-        .iter()
-        .map(|f| (f.name.clone(), f.relative_path.clone()))
-        .collect();
+    // Disk space pre-check before approval (accounts for concurrent reservations when limits present).
+    let pre_disk_check = match limits.as_ref() {
+        Some(lim) => lim.check_disk_space_with_reservations(&effective_dir, total_bytes),
+        None => check_sufficient_disk_space(&effective_dir, total_bytes),
+    };
+    if let Err(err) = pre_disk_check {
+        let reject = ProtocolMessage::TransferDecision {
+            transfer_id: offer.transfer_id.clone(),
+            accepted: false,
+            reason: Some(err.to_string()),
+        };
+        let _ = timeout(Duration::from_secs(3), write_frame(&mut stream, &reject)).await;
+        graceful_tls_shutdown(&mut stream).await;
+        emit_failed(
+            &event_tx,
+            &repaint_ctx,
+            &offer.transfer_id,
+            &offer.sender_name,
+            &summary_name,
+            total_bytes,
+            err.to_string(),
+        );
+        return;
+    }
 
     // 1. Jika tidak di-Auto-Accept di background, minta persetujuan eksplisit GUI
     let approval = if let Some(app) = background_approval {
         app
     } else {
+        // Enforce pending approval cap identically to v2 (F6).
+        let _approval_permit = if let Some(lim) = limits.as_ref() {
+            match lim.try_acquire_pending_approval() {
+                Some(permit) => Some(permit),
+                None => {
+                    let reason = "Too many pending transfer approval requests.".to_string();
+                    let reject = ProtocolMessage::TransferDecision {
+                        transfer_id: offer.transfer_id.clone(),
+                        accepted: false,
+                        reason: Some(reason.clone()),
+                    };
+                    let _ = timeout(Duration::from_secs(3), write_frame(&mut stream, &reject)).await;
+                    graceful_tls_shutdown(&mut stream).await;
+                    emit_cancelled(
+                        &event_tx,
+                        &repaint_ctx,
+                        &offer.transfer_id,
+                        &offer.sender_name,
+                        &summary_name,
+                        total_bytes,
+                        reason,
+                    );
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+
         let conflicting_files = find_existing_conflicts_with_relpaths(&effective_dir, &rel_entries);
-        let display_fp = offer
+        // Never display attacker-claimed JSON sender_fingerprint as verification code (fixes F4).
+        let short_fp = offer
             .authenticated_fingerprint
             .as_deref()
-            .or(offer.sender_fingerprint.as_deref());
-        let short_fp = display_fp
             .map(format_short_fingerprint)
             .unwrap_or_else(|| "UNVERIFIED".to_string());
 
@@ -200,7 +381,12 @@ pub async fn handle_incoming_transfer_with_policy<S>(
             files: offer
                 .files
                 .iter()
-                .map(|f| (f.name.clone(), f.size_bytes))
+                .map(|f| {
+                    (
+                        f.relative_path.clone().unwrap_or_else(|| f.name.clone()),
+                        f.size_bytes,
+                    )
+                })
                 .collect(),
             conflicting_files,
             selected_conflict_resolution: ConflictResolution::Rename,
@@ -329,6 +515,83 @@ pub async fn handle_incoming_transfer_with_policy<S>(
         }
     }
 
+    // Enforce active transfer concurrency permit & atomic disk reservation identically to v2 (F6).
+    let _active_transfer_permit = if let Some(lim) = limits.as_ref() {
+        match lim.try_acquire_active_transfer() {
+            Some(permit) => Some(permit),
+            None => {
+                let reason = "Receiver busy: maximum concurrent transfers reached.".to_string();
+                let reject = ProtocolMessage::TransferDecision {
+                    transfer_id: offer.transfer_id.clone(),
+                    accepted: false,
+                    reason: Some(reason.clone()),
+                };
+                let _ = timeout(Duration::from_secs(3), write_frame(&mut stream, &reject)).await;
+                graceful_tls_shutdown(&mut stream).await;
+                emit_cancelled(
+                    &event_tx,
+                    &repaint_ctx,
+                    &offer.transfer_id,
+                    &offer.sender_name,
+                    &summary_name,
+                    total_bytes,
+                    reason,
+                );
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let _disk_guard = if let Some(lim) = limits.as_ref() {
+        match lim.try_reserve_disk_space(&approval.save_dir, total_bytes) {
+            Ok(g) => Some(g),
+            Err(err) => {
+                let reason = err.to_string();
+                let reject = ProtocolMessage::TransferDecision {
+                    transfer_id: offer.transfer_id.clone(),
+                    accepted: false,
+                    reason: Some(reason.clone()),
+                };
+                let _ = timeout(Duration::from_secs(3), write_frame(&mut stream, &reject)).await;
+                graceful_tls_shutdown(&mut stream).await;
+                emit_failed(
+                    &event_tx,
+                    &repaint_ctx,
+                    &offer.transfer_id,
+                    &offer.sender_name,
+                    &summary_name,
+                    total_bytes,
+                    reason,
+                );
+                return;
+            }
+        }
+    } else {
+        if let Err(err) = check_sufficient_disk_space(&approval.save_dir, total_bytes) {
+            let reason = err.to_string();
+            let reject = ProtocolMessage::TransferDecision {
+                transfer_id: offer.transfer_id.clone(),
+                accepted: false,
+                reason: Some(reason.clone()),
+            };
+            let _ = timeout(Duration::from_secs(3), write_frame(&mut stream, &reject)).await;
+            graceful_tls_shutdown(&mut stream).await;
+            emit_failed(
+                &event_tx,
+                &repaint_ctx,
+                &offer.transfer_id,
+                &offer.sender_name,
+                &summary_name,
+                total_bytes,
+                reason,
+            );
+            return;
+        }
+        None
+    };
+
     // 3. Kirim persetujuan Accept ke pengirim
     let accept_msg = ProtocolMessage::TransferDecision {
         transfer_id: offer.transfer_id.clone(),
@@ -352,6 +615,21 @@ pub async fn handle_incoming_transfer_with_policy<S>(
     let mut tracker = SpeedTracker::start();
     let mut overall_received: u64 = 0;
     let mut saved_paths: Vec<PathBuf> = Vec::with_capacity(total_files);
+    struct CreatedDirsGuard {
+        dirs: Vec<PathBuf>,
+        disarmed: bool,
+    }
+    impl Drop for CreatedDirsGuard {
+        fn drop(&mut self) {
+            if !self.disarmed && !self.dirs.is_empty() {
+                cleanup_empty_created_dirs(&self.dirs);
+            }
+        }
+    }
+    let mut created_dirs_guard = CreatedDirsGuard {
+        dirs: Vec::new(),
+        disarmed: false,
+    };
 
     for (expected_idx, expected_meta) in offer.files.iter().enumerate() {
         let start_frame = match wait_next_frame(&mut stream, &mut cancel_rx).await {
@@ -439,7 +717,11 @@ pub async fn handle_incoming_transfer_with_policy<S>(
 
         // Tentukan folder & nama file tujuan aman (dengan verifikasi symlink/junction pada subfolder)
         let (target_dir, target_file_name) = match expected_meta.relative_path.as_deref() {
-            Some(rel_raw) => match resolve_safe_subdirectory(&approval.save_dir, rel_raw) {
+            Some(rel_raw) => match resolve_safe_subdirectory_tracking(
+                &approval.save_dir,
+                rel_raw,
+                &mut created_dirs_guard.dirs,
+            ) {
                 Ok(pair) => pair,
                 Err(err) => {
                     send_cancel(&mut stream, &offer.transfer_id, &err.to_string()).await;
@@ -540,8 +822,35 @@ pub async fn handle_incoming_transfer_with_policy<S>(
 
         let mut chunk_buf = vec![0u8; CHUNK_SIZE];
         let expected_sha256: String;
+        let mut progress_window_start = tokio::time::Instant::now();
+        let mut progress_window_bytes: u64 = 0;
         loop {
-            match wait_next_frame_into(&mut stream, &mut chunk_buf, &mut cancel_rx).await {
+            let elapsed = progress_window_start.elapsed();
+            if size_bytes > 0
+                && file_received < size_bytes
+                && elapsed >= watchdog.progress_window
+                && progress_window_bytes < watchdog.min_bytes_per_window
+            {
+                drop(temp_file);
+                temp_guard.abort();
+                graceful_tls_shutdown(&mut stream).await;
+                emit_failed(
+                    &event_tx,
+                    &repaint_ctx,
+                    &offer.transfer_id,
+                    &offer.sender_name,
+                    &summary_name,
+                    total_bytes,
+                    "Transfer stalled: insufficient data progress within deadline.".to_string(),
+                );
+                return;
+            }
+            let remaining_window = watchdog
+                .progress_window
+                .saturating_sub(elapsed)
+                .max(Duration::from_millis(1));
+            let frame_timeout = STREAM_IO_TIMEOUT.min(remaining_window);
+            match wait_next_frame_into_timeout(&mut stream, &mut chunk_buf, &mut cancel_rx, frame_timeout).await {
                 NextFrameRefOutcome::Frame(WireFrameRef::Chunk(n)) => {
                     let bytes = &chunk_buf[..n];
                     file_received = file_received.saturating_add(n as u64);
@@ -557,6 +866,28 @@ pub async fn handle_incoming_transfer_with_policy<S>(
                             &summary_name,
                             total_bytes,
                             format!("Received more bytes than declared for '{file_name}'."),
+                        );
+                        return;
+                    }
+
+                    progress_window_bytes = progress_window_bytes.saturating_add(n as u64);
+                    if progress_window_bytes >= watchdog.min_bytes_per_window {
+                        progress_window_start = tokio::time::Instant::now();
+                        progress_window_bytes = 0;
+                    } else if progress_window_start.elapsed() >= watchdog.progress_window
+                        && file_received < size_bytes
+                    {
+                        drop(temp_file);
+                        temp_guard.abort();
+                        graceful_tls_shutdown(&mut stream).await;
+                        emit_failed(
+                            &event_tx,
+                            &repaint_ctx,
+                            &offer.transfer_id,
+                            &offer.sender_name,
+                            &summary_name,
+                            total_bytes,
+                            "Transfer stalled: slow-drip progress below minimum rate.".to_string(),
                         );
                         return;
                     }
@@ -816,6 +1147,9 @@ pub async fn handle_incoming_transfer_with_policy<S>(
         }
     }
 
+    // All files committed safely — disarm empty-directory cleanup guard.
+    created_dirs_guard.disarmed = true;
+
     // Tunggu sinyal TransferComplete singkat lalu lakukan graceful TLS shutdown
     let _ = timeout(Duration::from_secs(3), read_wire_frame(&mut stream)).await;
     graceful_tls_shutdown(&mut stream).await;
@@ -871,10 +1205,11 @@ enum NextFrameRefOutcome {
     Error(String),
 }
 
-async fn wait_next_frame_into<S: AsyncRead + Unpin>(
+async fn wait_next_frame_into_timeout<S: AsyncRead + Unpin>(
     stream: &mut S,
     chunk_buf: &mut [u8],
     cancel_rx: &mut watch::Receiver<bool>,
+    io_timeout: Duration,
 ) -> NextFrameRefOutcome {
     if *cancel_rx.borrow() {
         return NextFrameRefOutcome::LocalCancelled;
@@ -888,7 +1223,7 @@ async fn wait_next_frame_into<S: AsyncRead + Unpin>(
                 NextFrameRefOutcome::Error("Transfer cancellation channel closed.".to_string())
             }
         }
-        res = timeout(STREAM_IO_TIMEOUT, read_wire_frame_into(stream, chunk_buf)) => {
+        res = timeout(io_timeout, read_wire_frame_into(stream, chunk_buf)) => {
             match res {
                 Ok(Ok(frame)) => NextFrameRefOutcome::Frame(frame),
                 Ok(Err(err)) => NextFrameRefOutcome::Error(format!("Connection interrupted: {err}")),

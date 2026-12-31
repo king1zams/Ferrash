@@ -8,6 +8,7 @@ license = "MIT"
 [dependencies]
 eframe = "0.31"
 egui = "0.31"
+icu_normalizer = { version = "2", default-features = false, features = ["compiled_data"] }
 local-ip-address = "0.6"
 mdns-sd = "0.13"
 rcgen = "0.13"
@@ -19,6 +20,9 @@ sha2 = "0.10"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-rustls = "0.26"
 uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [profile.release]
 opt-level = 3

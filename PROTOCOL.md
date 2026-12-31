@@ -15,16 +15,16 @@
    - Discovery never authenticates a device or grants trust.
 2. **Persistent Cryptographic Identity & Trust Store:**
    - Each device generates a UUID v4 `device_id` and ECDSA P-256 X.509v3 self-signed certificate (5-year validity, `notBefore = now - 24h`) once on first run.
-   - **Windows:** `%APPDATA%\Ferrash\identity_cert.der` + DPAPI-encrypted `identity_key.dpapi` (owner-only NTFS ACL).
-   - **Android:** `<filesDir>/ferrash_identity.p12.enc` wrapped with Android Keystore AES-256-GCM (mode `0600`).
+   - **Windows:** `%APPDATA%\Ferrash\identity_cert.der` + DPAPI-encrypted `identity_key.dpapi` (owner-only NTFS ACL). Non-Windows targets fail closed on DPAPI/disk-space helpers instead of falling back to plaintext.
+   - **Android:** `<filesDir>/ferrash_identity.p12.enc` wrapped with Android Keystore AES-256-GCM (mode `0600`). Fresh identity generation and resets are **fail-closed** (never silently writing plaintext `.p12`); legacy plaintext `.p12` files migrate automatically with a persistent UI warning and recovery reset option if migration fails.
    - Corrupted or unreadable identity files are never silently overwritten.
-   - Out-of-band pairing QR URI (`ferrash://pair?v=1&id=...&name=...&type=...&fp=<64-HEX>&port=...&ip=...`) carries only a reference fingerprint; trust is recorded only after a live TLS 1.3 handshake verifies the peer owns the private key matching `fp`.
+   - Out-of-band pairing QR URI (`ferrash://pair?v=1&id=...&name=...&type=...&fp=<64-HEX>&port=...&ip=...`, max `1024` bytes, duplicate parameters rejected) carries only a reference fingerprint; trust is recorded only after a live TLS 1.3 handshake verifies the peer owns the private key matching `fp`.
 3. **Transport Security:**
    - Dual-stack TCP (`[::]` with `IPV6_V6ONLY = false`, fallback `0.0.0.0`, default port `53317`, valid range `1024..=65535`).
    - Mandatory **TLS 1.3 (RFC 8446)** with SNI `"ferrash.local"` and strict `notBefore`/`notAfter` certificate validation (`E2005`). No plaintext or TLS 1.2 fallback.
-   - Optional-to-mandatory **mTLS**: servers request client certificates (`offer_client_auth` / `wantClientAuth`), and Ferrash clients always present their persistent certificate. Auto Accept and Resume require an authenticated mTLS peer fingerprint.
+   - Optional-to-mandatory **mTLS**: servers request client certificates (`offer_client_auth` / `wantClientAuth`), and Ferrash clients always present their persistent certificate. Auto Accept and Resume require an authenticated mTLS peer fingerprint. Unauthenticated v1/v2 offers always display `"UNVERIFIED"` in the approval dialog (never JSON-claimed fingerprints).
    - Pinned 256-bit SHA-256 certificate verification on every connection to a trusted peer (`E2002` on mismatch).
-   - Full authenticated handshake on every connection (no TLS session resumption / 0-RTT).
+   - **No TLS session resumption / 0-RTT:** Explicitly enforced in Rust (`rustls` `NoClientSessionStorage` / `NoServerSessionStorage`). On Android (JSSE/Conscrypt, which has no standard API flag to disable TLS 1.3 session tickets globally), Ferrash creates a fresh `SSLContext` per outbound connection, sets `sessionCacheSize = 1` and `sessionTimeout = 1s`, and calls `sslSocket.session.invalidate()` immediately after handshake completion.
 4. **Application Framing (`ferrash/2`):**
    - Fixed 16-byte Big-Endian binary header, paginated JSON manifests, binary `FILE_CHUNK` streaming, credit-based flow control (`WINDOW_UPDATE`), explicit 17-state machine, structured error codes (`E1001..E5007`), and authenticated 5-message resume.
 
@@ -40,6 +40,13 @@
 | Unsupported ALPN | `["ferrash/2", "ferrash/1"]` | TLS alert `no_application_protocol` | Rejected (`E3001`) |
 
 v1 and v2 frames are never parsed ambiguously on the same TLS stream.
+
+> **Platform ALPN offer details:**
+> - **Handshake probes:** Both Windows (Rust) and Android (Kotlin) offer `["ferrash/2", "ferrash/1"]` and fall back to v1 on the same TLS stream if the peer omits ALPN.
+> - **Outbound transfers:** Windows (`run_v2_send_transfer`) offers `["ferrash/2"]` and opens a separate legacy v1 fallback connection if the peer rejects v2; Android (`runV2SendTransfer`) offers `["ferrash/2", "ferrash/1"]` and falls back to v1 if `ferrash/2` is not selected.
+> - **Resume:** Both Windows and Android offer `["ferrash/2"]` only.
+
+> **Session field verification:** Both platforms enforce strictly monotonic per-connection `msg_id` (`>= 1`) and verify `SESSION_ACK.in_reply_to == SESSION_HELLO.msg_id`. Other session fields (`client_nonce`, `server_nonce`, `session_id`, `stream_id`, `protocol_minor`) are format-validated metadata; cryptographic channel binding, authentication, and replay protection are enforced at the **TLS 1.3 + certificate fingerprint pinning** layer rather than application-level MACs over those fields.
 
 ---
 
@@ -91,11 +98,11 @@ Offset  Width  Field         Allowed Values
 
 ## 4. Chunk Negotiation, Flow Control & Integrity
 
-- **Chunk size:** Negotiated in `64 KiB ..= 256 KiB` (default `64 KiB`).
-- **Credit-based backpressure:** `initial_window_bytes = 2 MiB`, `MAX_CREDIT_WINDOW = 4 MiB`. Receiver replenishes credits via `WINDOW_UPDATE` as chunks are flushed to disk.
+- **Chunk size:** Negotiated in `64 KiB ..= 256 KiB` via `min(client_pref, server_pref)` clamped to the overlapping `[min, max]` range. The protocol floor/fallback default is `64 KiB`; Ferrash `v2.1.1+` peers advertise `preferred_chunk_bytes = 128 KiB` so `v2.1.1 ↔ v2.1.1` transfers negotiate **`128 KiB`** automatically while remaining backward compatible with `64 KiB` peers.
+- **Credit-based backpressure:** `initial_window_bytes = 2 MiB`, `MAX_CREDIT_WINDOW = 4 MiB`. Receiver replenishes credits via `WINDOW_UPDATE` as chunks are flushed to disk. Senders reject zero-byte credits and bound tiny-credit loops and credit-wait deadlines.
 - **Canonical manifest digest (`manifest_sha256`):** `SHA-256` over UTF-8 lines `"{index}\t{relative_path_or_name}\t{size_bytes}\n"` sorted by `index`.
-- **Per-file & batch integrity:** Receiver writes into a `.part` temporary file (or `MediaStore` `IS_PENDING = 1` when direct streaming is used for non-resumable Android Downloads), verifies exact byte count and full SHA-256, syncs/commits atomically, and only then sends `FILE_VERIFIED(ok=true)`.
-- **Path safety:** Both platforms validate filenames (`<= 200` Unicode scalar values), reject traversal (`..`), Windows reserved names (`CON`, `NUL`, `COM1..9`, `LPT1..9`), Unicode BiDi/zero-width spoofing chars (`U+202E`, `U+200B`, etc.), symlink/junction escapes, and folder depths `> 20`.
+- **Per-file & batch integrity:** Receiver writes into an unpredictable `.ferrash-<uuid>.part` temporary file opened with `create_new` / `O_EXCL` (or `MediaStore` `IS_PENDING = 1` when direct streaming is used for non-resumable Android Downloads), verifies exact byte count and full SHA-256, syncs and re-validates parent containment right before atomic commit, and only then sends `FILE_VERIFIED(ok=true)`.
+- **Path & device-name safety:** Both platforms validate filenames (`<= 200` Unicode scalar values) and relative paths (`<= 240` Unicode scalar values, depth `<= 20`), reject traversal (`..`), internal staging names (`.ferrash-*.part`), Windows reserved names (`CON`, `PRN`, `AUX`, `NUL`, `CONIN$`, `CONOUT$`, `COM0..9`, `LPT0..9`), Unicode BiDi/zero-width spoofing chars (`U+202E`, `U+200B`, etc.) in both filenames and device names, non-ASCII whitespace (NBSP `U+00A0`, etc.), duplicate/case-only/NFC-NFD/file-vs-directory manifest collisions before approval, and symlink/junction escapes.
 
 ---
 
@@ -114,10 +121,11 @@ Offset  Width  Field         Allowed Values
 | Resource / Timeout | Limit |
 |---|---|
 | Max incoming TCP / TLS handshakes / per-IP | `16` / `8` / `4` |
-| Max pending approvals / active transfers | `8` / `3` (configurable `1..=8`) |
-| Max files / manifest pages / manifest size | `2,000` / `100` / `2 MiB` |
-| Resume TTL / max retained sessions | `24 hours` / `16` |
-| Connect / handshake / idle / approval / I/O / TLS shutdown | `4s` / `4s` / `60s` / `120s` / `15s` / `1s` |
+| Max pending approvals / active transfers | `8` / default **`3` on Windows**, **`4` on Android** (configurable `1..=8`; enforced identically for v1 and v2) |
+| Max files / manifest pages / manifest size | `2,000` (v2; `500` on legacy v1) / `100` / `2 MiB` |
+| Max file size per entry | `1 PiB` (`2^50` bytes), checked arithmetic with no wrap |
+| Resume TTL / max retained sessions | `24 hours` / `16` (all loaded records re-validated before disk access) |
+| Connect / handshake / idle / manifest / approval / I/O / progress window / TLS shutdown | `4s` / `4s` / `60s` *(absolute command deadline, not reset by PING)* / `30s` / `120s` / `15s` / `16 KiB per 15s` / `1s` |
 
 Error code ranges:
 - `1001–1003`: TCP transport (`CONN_REFUSED`, `CONN_TIMEOUT`, `HOST_UNREACHABLE`)

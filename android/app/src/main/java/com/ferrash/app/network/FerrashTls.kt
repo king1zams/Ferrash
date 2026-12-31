@@ -1,7 +1,9 @@
 package com.ferrash.app.network
 
+import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
+import android.util.Log
 import com.ferrash.app.domain.ProtocolConstants
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -59,6 +61,17 @@ sealed class IdentityStorageException(message: String, cause: Throwable? = null)
 
     class Inaccessible(message: String, cause: Throwable? = null) :
         IdentityStorageException(message, cause)
+
+    /** AndroidKeyStore tidak tersedia atau gagal membungkus kunci — menolak fallback plaintext diam-diam (F7). */
+    class KeystoreUnavailable(message: String, cause: Throwable? = null) :
+        IdentityStorageException(message, cause)
+}
+
+/** Abstraksi pembungkus kunci at-rest (default: AndroidKeyStore AES-256-GCM; dapat disuntikkan pada unit test). */
+interface IdentityKeyWrapper {
+    fun isAvailable(): Boolean
+    fun wrap(plaintext: ByteArray): ByteArray
+    fun unwrap(blob: ByteArray): ByteArray
 }
 
 data class TlsIdentity(
@@ -102,12 +115,40 @@ object FerrashTls {
         return MessageDigest.isEqual(ba, bb)
     }
 
+    private object AndroidKeyStoreWrapper : IdentityKeyWrapper {
+        override fun isAvailable(): Boolean = isAndroidKeyStoreAvailable()
+        override fun wrap(plaintext: ByteArray): ByteArray = wrapWithAndroidKeyStore(plaintext)
+        override fun unwrap(blob: ByteArray): ByteArray = unwrapWithAndroidKeyStore(blob)
+    }
+
+    private fun isRunningOnAndroidRuntime(): Boolean = try {
+        Build.VERSION.SDK_INT > 0
+    } catch (_: Throwable) {
+        false
+    }
+
+    private fun logErrorSafe(msg: String, err: Throwable? = null) {
+        try {
+            if (err != null) Log.e("FerrashTls", msg, err) else Log.e("FerrashTls", msg)
+        } catch (_: Throwable) {
+            // Host JVM unit tests may not stub android.util.Log.
+        }
+    }
+
     /**
-     * Memuat identitas TLS persisten (terenkripsi Android Keystore AES-256-GCM bila tersedia di Android,
+     * Memuat identitas TLS persisten (terenkripsi AndroidKeyStore AES-256-GCM pada perangkat Android,
      * dengan migrasi aman satu kali dari `ferrash_identity.p12` lama), atau membuatnya sekali pada first launch.
-     * File yang korup atau tidak dapat dibaca tidak pernah ditimpa diam-diam.
+     *
+     * Fail-closed (F7): pada runtime Android (`requireEncryption = true`), pembuatan/reset identitas baru
+     * TIDAK PERNAH jatuh kembali secara diam-diam ke file PKCS12 plaintext bila AndroidKeyStore gagal.
      */
-    fun loadOrGenerateIdentity(deviceId: String, keyStoreFile: File): TlsIdentity {
+    fun loadOrGenerateIdentity(
+        deviceId: String,
+        keyStoreFile: File,
+        requireEncryption: Boolean = isRunningOnAndroidRuntime(),
+        keyWrapper: IdentityKeyWrapper = AndroidKeyStoreWrapper,
+        onLegacyMigrationWarning: ((String) -> Unit)? = null
+    ): TlsIdentity {
         val encFile = File(keyStoreFile.parentFile, "${keyStoreFile.name}.enc")
         val hasEnc = encFile.exists()
         val hasLegacy = keyStoreFile.exists()
@@ -116,15 +157,21 @@ object FerrashTls {
             if (!encFile.canRead()) {
                 throw IdentityStorageException.Inaccessible("Encrypted TLS identity is not readable: ${encFile.name}")
             }
-            return try {
+            val identity = try {
                 val blob = encFile.readBytes()
-                val p12Bytes = unwrapWithAndroidKeyStore(blob)
+                val p12Bytes = keyWrapper.unwrap(blob)
                 loadIdentityFromPkcs12Bytes(p12Bytes)
             } catch (e: IdentityStorageException) {
                 throw e
             } catch (e: Exception) {
                 throw IdentityStorageException.Corrupted("Encrypted TLS identity keystore is corrupted: ${e.message}", e)
             }
+            if (hasLegacy) {
+                val msg = "Encrypted identity loaded, but legacy plaintext ${keyStoreFile.name} still exists on disk."
+                logErrorSafe(msg)
+                onLegacyMigrationWarning?.invoke(msg)
+            }
+            return identity
         }
 
         if (hasLegacy) {
@@ -149,16 +196,29 @@ object FerrashTls {
                 )
             }
 
-            // Safe one-time migration to AndroidKeyStore-wrapped file when running on Android.
-            if (isAndroidKeyStoreAvailable()) {
-                runCatching {
-                    val wrapped = wrapWithAndroidKeyStore(rawBytes)
-                    writeFileAtomic0600(encFile, wrapped)
-                    val roundTrip = unwrapWithAndroidKeyStore(encFile.readBytes())
-                    val verified = loadIdentityFromPkcs12Bytes(roundTrip)
-                    if (verified.fingerprintHex == identity.fingerprintHex) {
-                        keyStoreFile.delete()
+            // Safe one-time migration to wrapped file; NEVER swallow failures silently on Android (F7).
+            if (requireEncryption || keyWrapper.isAvailable()) {
+                try {
+                    if (!keyWrapper.isAvailable()) {
+                        throw IllegalStateException("AndroidKeyStore provider is unavailable.")
                     }
+                    val wrapped = keyWrapper.wrap(rawBytes)
+                    writeFileAtomic0600(encFile, wrapped)
+                    val roundTrip = keyWrapper.unwrap(encFile.readBytes())
+                    val verified = loadIdentityFromPkcs12Bytes(roundTrip)
+                    if (verified.fingerprintHex != identity.fingerprintHex) {
+                        encFile.delete()
+                        throw IllegalStateException("Migrated keystore fingerprint verification failed.")
+                    }
+                    if (!keyStoreFile.delete()) {
+                        val msg = "Encrypted identity created, but legacy plaintext ${keyStoreFile.name} could not be deleted."
+                        logErrorSafe(msg)
+                        onLegacyMigrationWarning?.invoke(msg)
+                    }
+                } catch (e: Exception) {
+                    val msg = "Legacy plaintext identity migration to AndroidKeyStore failed: ${e.message}"
+                    logErrorSafe(msg, e)
+                    onLegacyMigrationWarning?.invoke(msg)
                 }
             }
             return identity
@@ -166,40 +226,128 @@ object FerrashTls {
 
         val (key, cert) = generateKeyAndCert(deviceId)
         val p12Bytes = encodePkcs12Bytes(key, cert)
-        if (isAndroidKeyStoreAvailable()) {
-            val wrapped = runCatching { wrapWithAndroidKeyStore(p12Bytes) }.getOrNull()
-            if (wrapped != null) {
-                writeFileAtomic0600(encFile, wrapped)
-                return buildIdentityFromKeyAndCert(key, cert)
-            }
-        }
-        writeFileAtomic0600(keyStoreFile, p12Bytes)
+        persistNewIdentityBytes(p12Bytes, keyStoreFile, encFile, requireEncryption, keyWrapper)
         return buildIdentityFromKeyAndCert(key, cert)
     }
 
     /**
      * Secara eksplisit membuat ulang identitas TLS hanya atas permintaan pemulihan pengguna.
      * File lama dicadangkan ke `.bak` sebelum identitas baru ditulis.
+     * Fail-closed (F7): menolak menulis PKCS12 plaintext bila enkripsi wajib tetapi gagal.
      */
-    fun resetAndRegenerateIdentity(deviceId: String, keyStoreFile: File): TlsIdentity {
+    fun resetAndRegenerateIdentity(
+        deviceId: String,
+        keyStoreFile: File,
+        requireEncryption: Boolean = isRunningOnAndroidRuntime(),
+        keyWrapper: IdentityKeyWrapper = AndroidKeyStoreWrapper
+    ): TlsIdentity {
         val encFile = File(keyStoreFile.parentFile, "${keyStoreFile.name}.enc")
-        if (encFile.exists()) {
-            runCatching { encFile.renameTo(File(encFile.parentFile, "${encFile.name}.bak")) }
-        }
-        if (keyStoreFile.exists()) {
-            runCatching { keyStoreFile.renameTo(File(keyStoreFile.parentFile, "${keyStoreFile.name}.bak")) }
-        }
         val (key, cert) = generateKeyAndCert(deviceId)
         val p12Bytes = encodePkcs12Bytes(key, cert)
-        if (isAndroidKeyStoreAvailable()) {
-            val wrapped = runCatching { wrapWithAndroidKeyStore(p12Bytes) }.getOrNull()
-            if (wrapped != null) {
-                writeFileAtomic0600(encFile, wrapped)
-                return buildIdentityFromKeyAndCert(key, cert)
+
+        // Wrap BEFORE moving old files to `.bak` so a Keystore failure never destroys existing files.
+        val mustWrap = requireEncryption || keyWrapper !== AndroidKeyStoreWrapper || keyWrapper.isAvailable()
+        val wrappedBytes = if (mustWrap) {
+            if (!keyWrapper.isAvailable()) {
+                val msg = "AndroidKeyStore is unavailable; refusing to persist unencrypted TLS private key."
+                logErrorSafe(msg)
+                throw IdentityStorageException.KeystoreUnavailable(msg)
+            }
+            try {
+                keyWrapper.wrap(p12Bytes)
+            } catch (e: Exception) {
+                val msg = "Failed to wrap TLS identity with AndroidKeyStore: ${e.message}"
+                logErrorSafe(msg, e)
+                throw IdentityStorageException.KeystoreUnavailable(msg, e)
+            }
+        } else {
+            null
+        }
+
+        if (encFile.exists()) {
+            val bak = File(encFile.parentFile, "${encFile.name}.bak")
+            if (!encFile.renameTo(bak)) {
+                logErrorSafe("Failed to archive old encrypted identity to ${bak.name}")
             }
         }
-        writeFileAtomic0600(keyStoreFile, p12Bytes)
+        if (keyStoreFile.exists()) {
+            val bak = File(keyStoreFile.parentFile, "${keyStoreFile.name}.bak")
+            if (!keyStoreFile.renameTo(bak)) {
+                logErrorSafe("Failed to archive old legacy identity to ${bak.name}")
+            }
+        }
+
+        if (wrappedBytes != null) {
+            writeFileAtomic0600(encFile, wrappedBytes)
+        } else {
+            writeFileAtomic0600(keyStoreFile, p12Bytes)
+        }
         return buildIdentityFromKeyAndCert(key, cert)
+    }
+
+    /** Returns true if both encrypted `.enc` and legacy plaintext `.p12` files coexist on disk (R4). */
+    fun hasLegacyPlaintextCoexisting(keyStoreFile: File): Boolean {
+        val encFile = File(keyStoreFile.parentFile, "${keyStoreFile.name}.enc")
+        return encFile.exists() && keyStoreFile.exists()
+    }
+
+    /**
+     * Safely removes the legacy plaintext `.p12` file ONLY AFTER verifying that the encrypted
+     * `.enc` file exists, unwraps cleanly through `keyWrapper`, and parses into a valid TLS identity (R4).
+     * Throws `IdentityStorageException` without deleting `.p12` if `.enc` cannot be verified.
+     */
+    fun deleteLegacyPlaintextAfterVerifyingEncrypted(
+        keyStoreFile: File,
+        keyWrapper: IdentityKeyWrapper = AndroidKeyStoreWrapper
+    ): Boolean {
+        val encFile = File(keyStoreFile.parentFile, "${keyStoreFile.name}.enc")
+        if (!encFile.exists() || !encFile.canRead()) {
+            throw IdentityStorageException.Inaccessible(
+                "Encrypted TLS identity ${encFile.name} is missing or unreadable; refusing to delete legacy plaintext."
+            )
+        }
+        try {
+            val blob = encFile.readBytes()
+            val p12Bytes = keyWrapper.unwrap(blob)
+            loadIdentityFromPkcs12Bytes(p12Bytes)
+        } catch (e: IdentityStorageException) {
+            throw e
+        } catch (e: Exception) {
+            throw IdentityStorageException.Corrupted(
+                "Encrypted TLS identity verification failed; legacy plaintext preserved: ${e.message}",
+                e
+            )
+        }
+        if (!keyStoreFile.exists()) return true
+        return keyStoreFile.delete()
+    }
+
+    private fun persistNewIdentityBytes(
+        p12Bytes: ByteArray,
+        keyStoreFile: File,
+        encFile: File,
+        requireEncryption: Boolean,
+        keyWrapper: IdentityKeyWrapper
+    ) {
+        val mustWrap = requireEncryption || keyWrapper !== AndroidKeyStoreWrapper || keyWrapper.isAvailable()
+        if (mustWrap) {
+            if (!keyWrapper.isAvailable()) {
+                val msg = "AndroidKeyStore is unavailable; refusing to write plaintext TLS identity."
+                logErrorSafe(msg)
+                throw IdentityStorageException.KeystoreUnavailable(msg)
+            }
+            val wrapped = try {
+                keyWrapper.wrap(p12Bytes)
+            } catch (e: Exception) {
+                val msg = "Failed to wrap TLS identity with AndroidKeyStore: ${e.message}"
+                logErrorSafe(msg, e)
+                throw IdentityStorageException.KeystoreUnavailable(msg, e)
+            }
+            writeFileAtomic0600(encFile, wrapped)
+            return
+        }
+        // Only reachable in host JVM unit tests (Build.VERSION.SDK_INT == 0) with default wrapper.
+        writeFileAtomic0600(keyStoreFile, p12Bytes)
     }
 
     private fun loadIdentityFromPkcs12Bytes(p12Bytes: ByteArray): TlsIdentity {
@@ -375,6 +523,12 @@ object FerrashTls {
 
         val sslContext = SSLContext.getInstance(TLS_PROTOCOL)
         sslContext.init(keyManagers, arrayOf<TrustManager>(FerrashOptionalClientTrustManager()), SecureRandom())
+        // Minimize TLS server session caching (JSSE/Conscrypt does not offer a standard disable-tickets flag,
+        // so we pair minimal timeout with per-connection session invalidation — F17).
+        runCatching {
+            sslContext.serverSessionContext?.sessionCacheSize = 1
+            sslContext.serverSessionContext?.sessionTimeout = 1
+        }
 
         return TlsIdentity(
             serverSocketFactory = sslContext.serverSocketFactory,
@@ -481,9 +635,13 @@ object FerrashTls {
             capturedFingerprint = capturedFingerprint
         )
 
-        // Fresh SSLContext per connection ensures full authenticated TLS 1.3 handshake (no PSK ticket reuse).
+        // Fresh SSLContext per connection + session invalidation ensures full authenticated TLS 1.3 handshake (no PSK reuse).
         val sslContext = SSLContext.getInstance(TLS_PROTOCOL)
         sslContext.init(clientIdentity?.keyManagers, arrayOf<TrustManager>(trustManager), SecureRandom())
+        runCatching {
+            sslContext.clientSessionContext?.sessionCacheSize = 1
+            sslContext.clientSessionContext?.sessionTimeout = 1
+        }
 
         val sslSocket = sslContext.socketFactory.createSocket(
             rawSocket,
@@ -502,6 +660,7 @@ object FerrashTls {
         sslSocket.sslParameters = params
 
         sslSocket.startHandshake()
+        runCatching { sslSocket.session.invalidate() }
         val selectedAlpn = runCatching { sslSocket.applicationProtocol.orEmpty() }.getOrDefault("")
         return TlsClientConnection(
             socket = sslSocket,

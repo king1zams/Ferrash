@@ -5,7 +5,7 @@ import java.util.Locale
 
 /**
  * Normative structured error codes (`E1001..E5007`) synchronized with `src/network/errors.rs`
- * and `PROTOCOL_V2.md` §9.
+ * and `PROTOCOL.md` §6.
  */
 enum class FerrashErrorCode(val code: Int, val symbolic: String, val retryable: Boolean) {
     // 1xxx — Transport (local)

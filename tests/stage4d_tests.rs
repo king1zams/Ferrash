@@ -110,12 +110,25 @@ fn trusted_device_security_rejects_unauthenticated_and_spoofed_identity() {
 #[test]
 fn tls_identity_persists_fingerprint_across_restarts() {
     let dir = TempDirGuard::new("tls-persist");
-    let first = TlsIdentity::load_or_generate("win-device-1", &dir.0).expect("gen tls");
-    let second = TlsIdentity::load_or_generate("win-device-1", &dir.0).expect("reload tls");
+    #[cfg(windows)]
+    {
+        let first = TlsIdentity::load_or_generate("win-device-1", &dir.0).expect("gen tls");
+        let second = TlsIdentity::load_or_generate("win-device-1", &dir.0).expect("reload tls");
 
-    assert_eq!(first.fingerprint_hex, second.fingerprint_hex);
-    assert_eq!(first.short_code, second.short_code);
-    assert_eq!(first.fingerprint_hex.len(), 64);
+        assert_eq!(first.fingerprint_hex, second.fingerprint_hex);
+        assert_eq!(first.short_code, second.short_code);
+        assert_eq!(first.fingerprint_hex.len(), 64);
+    }
+    #[cfg(not(windows))]
+    {
+        // On non-Windows platforms DPAPI is unavailable; identity persistence must fail closed
+        // without creating a plaintext private key on disk.
+        let err = TlsIdentity::load_or_generate("unix-device-1", &dir.0);
+        assert!(
+            err.is_err(),
+            "non-Windows load_or_generate must fail closed without plaintext fallback"
+        );
+    }
 }
 
 #[tokio::test]
