@@ -10,7 +10,7 @@ import kotlin.math.abs
  */
 object ProtocolConstants {
     const val APP_NAME = "Ferrash"
-    const val APP_VERSION = "2.1.1"
+    const val APP_VERSION = "2.2.0"
     const val PROTOCOL_VERSION = "1.0"
 
     const val DEFAULT_PORT = 53317

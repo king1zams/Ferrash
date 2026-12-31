@@ -37,8 +37,8 @@ android {
         // Minimum Android 10 (API 29) for native TLS 1.3 and scoped MediaStore Downloads support.
         minSdk = 29
         targetSdk = 35
-        versionCode = 5
-        versionName = "2.1.1"
+        versionCode = 6
+        versionName = "2.2.0"
 
         vectorDrawables {
             useSupportLibrary = true

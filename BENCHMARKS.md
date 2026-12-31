@@ -1,6 +1,6 @@
 # Ferrash Benchmarks
 
-This document reports **real, reproducible measurements** for Ferrash (current codebase **`v2.1.1`**, baseline hardware & loopback dataset collected on **`v2.1.0`**, Protocol v2 `ferrash/2` with TLS 1.3 + mutual certificate verification + streaming SHA-256 + atomic disk commit).
+This document reports **real, reproducible measurements** for Ferrash (current codebase **`v2.2.0`**, baseline hardware & loopback dataset collected on **`v2.1.0`**, Protocol v2 `ferrash/2` with TLS 1.3 + mutual certificate verification + streaming SHA-256 + atomic disk commit).
 
 All figures in tables below are **measured** unless explicitly labeled otherwise. Where a category could not be executed in an automated multi-run batch on hardware — or where `v2.1.1` behavior changed (default 128 KiB chunk negotiation and bounded 4-second scanning spinner) and requires fresh hardware re-measurement — it is explicitly labeled without fabricating numbers.
 

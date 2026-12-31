@@ -1,17 +1,21 @@
-# Ferrash v2.1.1 — Release Notes
+# Ferrash v2.2.0 — Release Notes
 
-Patch release fixing two performance issues on **Windows** and **Android** (Protocol v2 `ferrash/2`).
+Feature and security-hardening release for **Windows** and **Android** (Protocol v2 `ferrash/2`).
 
-## What's Fixed
+## What's New
 
-- **128 KiB Chunk Size Negotiation (Windows & Android)**:
-  - Both platforms previously hardcoded `preferred_chunk_bytes` to `64 KiB`, preventing `negotiate_chunk_size()` from ever negotiating larger chunks.
-  - Added `PREFERRED_CHUNK_BYTES = 128 KiB` on both Rust and Kotlin so v2.1.1 peers automatically negotiate `128 KiB` chunks (measured at `3.45 MB/s` vs `3.03 MB/s` for `64 KiB` on 16 MiB real 2.4 GHz Wi-Fi transfers in [BENCHMARKS.md](BENCHMARKS.md)).
-  - Fully backward compatible with older peers supporting `64 KiB` only.
-- **Windows Idle GUI CPU Fix**:
-  - The discovery scanning spinner on the Windows Home screen no longer triggers continuous `egui` repaints while idle in the background. It now runs for 4 seconds after scanning starts/refreshes and schedules a single wake-up to hide itself, while mDNS discovery continues running normally in the background.
+- **In-App Android QR Pairing Scanner**:
+  - Pair devices directly inside Ferrash Android using the built-in QR scanner (`CameraX` + `ZXing`, optional camera hardware) or manual pairing code paste.
+- **Windows Large-Folder Auto-Batch & Async Scan**:
+  - Folder scans run asynchronously off the UI thread with virtualized file-list rendering, and selections exceeding `2,000` files are automatically split into sequential batches.
+
+## Security & Reliability
+
+- Comprehensive security hardening across transfer protocol handling, pairing, device discovery, persistent identity storage, and cross-platform path/filename validation.
+- Improved resumable transfer stability, storage space checks, and platform path validation.
+- Added direct Rust dependencies `libc` (Unix targets only) and `icu_normalizer`.
 
 ## Upgrade Notes
 
-- **Android (`versionCode = 5`, `versionName = "2.1.1"`)**: Safe in-place upgrade from `v2.1.0` (`versionCode = 4`), preserving your persistent device identity and trusted devices.
-- **Windows**: Install `Ferrash-v2.1.1-windows-x64-setup.exe` or extract `Ferrash-v2.1.1-windows-x64.zip`.
+- **Android (`versionCode = 6`, `versionName = "2.2.0"`)**: Safe in-place upgrade from `v2.1.1` (`versionCode = 5`), preserving your persistent device identity and trusted devices.
+- **Windows**: Install `Ferrash-v2.2.0-windows-x64-setup.exe` or extract `Ferrash-v2.2.0-windows-x64.zip`.

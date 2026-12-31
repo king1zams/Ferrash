@@ -1,6 +1,6 @@
 [package]
 name = "file-transfer"
-version = "2.1.1"
+version = "2.2.0"
 edition = "2021"
 description = "Ferrash — Fast, private local file transfer over Wi-Fi for Windows and Android"
 license = "MIT"

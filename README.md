@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.1.1-4A86F7?style=flat-square" alt="Version: 2.1.1" />
+  <img src="https://img.shields.io/badge/Version-2.2.0-4A86F7?style=flat-square" alt="Version: 2.2.0" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android-4A86F7?style=flat-square" alt="Platform: Windows and Android" />
   <img src="https://img.shields.io/badge/Protocol-v2%20(ferrash%2F2)-34D399?style=flat-square" alt="Protocol: v2 (ferrash/2)" />
   <img src="https://img.shields.io/badge/Transport-TLS%201.3%20%2B%20mTLS-F59E0B?style=flat-square" alt="Transport: TLS 1.3 + mTLS" />
@@ -69,12 +69,12 @@ For detailed module layouts, threat boundaries, and wire specifications, see:
 ## Installation
 
 ### Windows
-1. Download `Ferrash-v2.1.1-windows-x64.zip` (portable) or `Ferrash-v2.1.1-windows-x64-setup.exe` (installer) from [GitHub Releases](https://github.com/king1zams/Ferrash/releases).
+1. Download `Ferrash-v2.2.0-windows-x64.zip` (portable) or `Ferrash-v2.2.0-windows-x64-setup.exe` (installer) from [GitHub Releases](https://github.com/king1zams/Ferrash/releases).
 2. Extract and launch `Ferrash.exe` (or run the installer).
 3. When prompted by Windows Defender Firewall on first launch, allow access on **Private networks** (TCP `53317` and mDNS UDP `5353`).
 
 ### Android
-1. Download `Ferrash-v2.1.1-android.apk` from [GitHub Releases](https://github.com/king1zams/Ferrash/releases).
+1. Download `Ferrash-v2.2.0-android.apk` from [GitHub Releases](https://github.com/king1zams/Ferrash/releases).
 2. Install the APK on your Android device (allow installs from your browser or file manager if prompted).
 3. Open **Ferrash**.
 
