@@ -282,30 +282,9 @@ impl ResumeStore {
     }
 
     /// Validates an incoming `RESUME_REQUEST` against authenticated peer, revocation state,
-    /// constant-time token match, expiry, manifest digest, and real SHA-256 of existing `.part` prefix.
-    #[allow(clippy::too_many_arguments)]
-    pub fn validate_and_hash_partial(
-        &self,
-        key: &CompositeTransferKey,
-        presented_token: &str,
-        manifest_sha256: &str,
-        file_index: u32,
-        expected_size: u64,
-        peer_is_revoked: bool,
-    ) -> Result<VerifiedResumeTarget, FerrashError> {
-        self.validate_and_hash_partial_inner(
-            key,
-            presented_token,
-            manifest_sha256,
-            file_index,
-            expected_size,
-            peer_is_revoked,
-            None,
-        )
-    }
-
-    /// Validates resume metadata & `.part` integrity while binding BOTH `record.save_dir` and
-    /// `temp_part_path` strictly inside the user's currently configured `approved_receive_root` (R7).
+    /// constant-time token match, expiry, manifest digest, and real SHA-256 of existing `.part` prefix,
+    /// while binding BOTH `record.save_dir` and `temp_part_path` strictly inside the user's currently
+    /// configured `approved_receive_root` (R7 / T6).
     #[allow(clippy::too_many_arguments)]
     pub fn validate_and_hash_partial_in_root(
         &self,

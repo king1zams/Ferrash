@@ -102,9 +102,12 @@ object TransferReceiver {
             return@withContext
         }
 
-        // Pre-validate relative paths, batch collisions, path length, & storage capacity before user approval (V1-03, F12)
+        // Pre-validate relative paths, 255B components, batch collisions, actual destination PATH_MAX, & storage before approval (V1-03, F12, T3)
         try {
-            val collisionErr = ProtocolConstants.validateManifestPathsAndCollisions(fileEntries)
+            val collisionErr = ProtocolConstants.validateManifestPathsAndCollisions(
+                entries = fileEntries,
+                basePathByteLength = storage.destinationBasePathByteLength()
+            )
             if (collisionErr != null) {
                 throw FerrashProtocolV2Exception(
                     com.ferrash.app.network.FerrashErrorCode.INVALID_PATH_OR_FILENAME,

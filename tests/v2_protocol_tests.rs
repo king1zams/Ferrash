@@ -833,20 +833,20 @@ async fn v2_resume_full_matrix_disconnect_restart_corruption_expiry_lock_revocat
 
     // 4. Test invalid token (E5003), cross-peer hijack (E5003), and changed manifest (E5006)
     let bad_tok_err = store_after_restart
-        .validate_and_hash_partial(&key, &"a".repeat(64), &manifest_sha, 0, payload.len() as u64, false)
+        .validate_and_hash_partial_in_root(&key, &"a".repeat(64), &manifest_sha, 0, payload.len() as u64, false, &dst_dir)
         .err()
         .unwrap();
     assert_eq!(bad_tok_err.code, ErrorCode::ResumeTokenInvalid);
 
     let other_key = CompositeTransferKey::new(&other_tls.fingerprint_hex, "tx-resume-01");
     let cross_peer_err = store_after_restart
-        .validate_and_hash_partial(&other_key, &rec.resume_token, &manifest_sha, 0, payload.len() as u64, false)
+        .validate_and_hash_partial_in_root(&other_key, &rec.resume_token, &manifest_sha, 0, payload.len() as u64, false, &dst_dir)
         .err()
         .unwrap();
     assert_eq!(cross_peer_err.code, ErrorCode::ResumeTokenInvalid);
 
     let bad_manifest_err = store_after_restart
-        .validate_and_hash_partial(&key, &rec.resume_token, &"b".repeat(64), 0, payload.len() as u64, false)
+        .validate_and_hash_partial_in_root(&key, &rec.resume_token, &"b".repeat(64), 0, payload.len() as u64, false, &dst_dir)
         .err()
         .unwrap();
     assert_eq!(bad_manifest_err.code, ErrorCode::ResumeManifestMismatch);
@@ -975,7 +975,7 @@ async fn v2_resume_full_matrix_disconnect_restart_corruption_expiry_lock_revocat
         .unwrap();
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let exp_err = store_after_restart
-        .validate_and_hash_partial(&exp_key, &exp_rec.resume_token, &manifest_sha, 0, payload.len() as u64, false)
+        .validate_and_hash_partial_in_root(&exp_key, &exp_rec.resume_token, &manifest_sha, 0, payload.len() as u64, false, &dst_dir)
         .err()
         .unwrap();
     assert_eq!(exp_err.code, ErrorCode::ResumeExpired);

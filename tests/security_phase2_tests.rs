@@ -299,13 +299,14 @@ fn f10_tampered_resume_record_rejected_without_deleting_victim_file() {
         "tampered resume record pointing outside save_dir must be rejected"
     );
     let err = store
-        .validate_and_hash_partial(
+        .validate_and_hash_partial_in_root(
             &key,
             &rec.resume_token,
             &rec.manifest_sha256,
             0,
             1024,
             false,
+            &save_dir,
         )
         .err()
         .expect("tampered resume must fail");

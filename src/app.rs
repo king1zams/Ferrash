@@ -2544,7 +2544,12 @@ pub(crate) fn validate_local_device_name(
 }
 
 /// Returns true if an incoming unauthenticated mDNS announcement conflicts with an existing
-/// fresh entry's network/service identity (prevents spoofed `device_id` hijacking of `Discovered` entries — R11).
+/// fresh entry's network/service identity (T2a / R11 / F8):
+/// - Rejects overwrite of manual entries.
+/// - Allows replacement once the existing entry is stale (`> DISCOVERY_STALE_TTL`, 180s) so a
+///   legitimate device that moved to a new IP recovers cleanly.
+/// - While fresh, rejects BOTH a different `mdns_fullname` AND a different `ip_address` (even if
+///   a LAN attacker spoofs the exact same fullname + `device_id`).
 pub(crate) fn should_reject_conflicting_mdns_overwrite(
     existing: &Device,
     incoming: &Device,
@@ -2559,12 +2564,17 @@ pub(crate) fn should_reject_conflicting_mdns_overwrite(
     if !is_fresh {
         return false;
     }
-    match (existing.mdns_fullname.as_deref(), incoming.mdns_fullname.as_deref()) {
-        (Some(cur_name), Some(new_name)) if cur_name != new_name => true,
-        (Some(_), None) if existing.ip_address != incoming.ip_address => true,
-        (None, Some(_)) if existing.ip_address != incoming.ip_address => true,
-        _ => false,
+    if let (Some(cur_name), Some(new_name)) = (
+        existing.mdns_fullname.as_deref(),
+        incoming.mdns_fullname.as_deref(),
+    ) {
+        if cur_name != new_name {
+            return true;
+        }
     }
+    !existing.ip_address.is_empty()
+        && !incoming.ip_address.is_empty()
+        && existing.ip_address != incoming.ip_address
 }
 
 /// Decides whether a discovered device entry should be pruned as stale (> 180s).
@@ -2798,6 +2808,53 @@ mod r3_auto_batch_tests {
             assert!(
                 should_prune_discovered_entry(&errored, Some(old_ts), now, false),
                 "stale errored entry > 180s may be pruned"
+            );
+        }
+    }
+
+    #[test]
+    fn t2a_same_fullname_different_ip_rejected_while_fresh_and_recovers_after_expiry() {
+        let now = Instant::now();
+        let legit = Device {
+            id: "dev-t2a".to_string(),
+            name: "Android-Phone".to_string(),
+            device_type: DeviceType::Android,
+            ip_address: "192.168.1.50".to_string(),
+            candidate_ips: vec!["192.168.1.50".to_string()],
+            port: 53317,
+            protocol_version: "2.0".to_string(),
+            status: ConnectionStatus::Discovered,
+            is_manual: false,
+            mdns_fullname: Some("Ferrash-legit._ferrash._tcp.local.".to_string()),
+            last_error: None,
+            cert_fingerprint: None,
+            receive_ready: true,
+        };
+
+        // Attacker spoofs the EXACT same device_id AND mdns_fullname, but from a different IP.
+        let spoof_same_fullname = Device {
+            ip_address: "192.168.1.99".to_string(),
+            candidate_ips: vec!["192.168.1.99".to_string()],
+            ..legit.clone()
+        };
+
+        // 1. While fresh (<= 180s), same-fullname + different-IP MUST be rejected.
+        assert!(
+            should_reject_conflicting_mdns_overwrite(&legit, &spoof_same_fullname, Some(now), now),
+            "same mdns_fullname with different IP must be rejected while existing entry is fresh"
+        );
+
+        // 2. Once expired (> 180s), a legitimate device that moved to a new IP MUST be able to recover.
+        let expired_ts = now.checked_sub(Duration::from_secs(200));
+        if let Some(old) = expired_ts {
+            assert!(
+                !should_reject_conflicting_mdns_overwrite(
+                    &legit,
+                    &spoof_same_fullname,
+                    Some(old),
+                    now
+                ),
+                "stale entry (> 180s) must allow replacement when legitimate device changes IP"
             );
         }
     }

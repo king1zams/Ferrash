@@ -225,6 +225,7 @@ async fn first_time_pairing_via_qr_payload_and_live_tls_pinning() {
 #[tokio::test]
 async fn reconnect_and_new_transfer_after_restart_verifies_pinned_fingerprint() {
     let dir = make_temp_dir("restart-reconnect");
+    #[cfg(windows)]
     let srv_dir = dir.join("srv");
     let cli_dir = dir.join("cli");
     let recv_dir = dir.join("recv");

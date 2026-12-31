@@ -114,10 +114,13 @@ object ProtocolConstants {
     }
 
     /**
-     * Validates an entire transfer manifest BEFORE user approval or filesystem writes (F12 / R8):
-     * - Every entry has a valid name & relative path within `MAX_RELATIVE_PATH_CHARS` and per-component 255 UTF-8 bytes.
+     * Validates an entire transfer manifest BEFORE user approval or filesystem writes (F12 / R8 / T3):
+     * - Every entry has a valid name & relative path within `MAX_RELATIVE_PATH_CHARS`.
+     * - Enforces `MAX_PATH_COMPONENT_BYTES` (255 UTF-8 bytes) per path segment matching Rust `file_manager.rs`
+     *   so multi-byte CJK/Unicode filenames exceeding ext4/F2FS/NTFS limits are rejected before approval.
      * - Enforces platform absolute destination path length (`basePathByteLength + 1 + relUtf8Bytes <= MAX_ANDROID_ABS_PATH_BYTES`)
-     *   so legitimate deep folders (> 240 chars) whose absolute path fits are accepted.
+     *   using the caller's actual destination storage base path length so legitimate deep folders (> 240 chars)
+     *   that fit are accepted while paths that would exceed `PATH_MAX` are rejected before transfer begins.
      * - Rejects duplicate destinations including case-only (`File.txt` vs `file.txt`) and
      *   Unicode NFC/NFD collisions (`café.txt` vs `cafe\u0301.txt`).
      * - Rejects file-vs-directory collisions within the same batch (`a/b` as file and `a/b/c` as file).
@@ -125,10 +128,11 @@ object ProtocolConstants {
      */
     fun validateManifestPathsAndCollisions(
         entries: List<Pair<String, String?>>,
-        basePathByteLength: Int = 64
+        basePathByteLength: Int = 0
     ): String? {
         val fileKeys = HashSet<String>(entries.size)
         val dirKeys = HashSet<String>()
+        val safeBaseLen = basePathByteLength.coerceAtLeast(0)
         for ((name, rel) in entries) {
             if (!isSafeFileName(name)) {
                 return "Unsafe file name rejected: '$name'"
@@ -144,7 +148,14 @@ object ProtocolConstants {
             } else {
                 name
             }
-            val absBytes = basePathByteLength + 1 + canonical.toByteArray(Charsets.UTF_8).size
+            val parts = canonical.split('/')
+            for (seg in parts) {
+                val segBytes = seg.toByteArray(Charsets.UTF_8).size
+                if (segBytes > MAX_PATH_COMPONENT_BYTES) {
+                    return "Path component '$seg' exceeds $MAX_PATH_COMPONENT_BYTES UTF-8 bytes ($segBytes bytes)."
+                }
+            }
+            val absBytes = safeBaseLen + 1 + canonical.toByteArray(Charsets.UTF_8).size
             if (absBytes > MAX_ANDROID_ABS_PATH_BYTES) {
                 return "Destination absolute path length ($absBytes bytes) exceeds platform limit ($MAX_ANDROID_ABS_PATH_BYTES bytes)."
             }
@@ -152,7 +163,6 @@ object ProtocolConstants {
             if (!fileKeys.add(normFile)) {
                 return "Duplicate or case/Unicode-colliding destination path in manifest: '$canonical'"
             }
-            val parts = canonical.split('/')
             if (parts.size > 1) {
                 val sb = StringBuilder()
                 for (i in 0 until parts.size - 1) {

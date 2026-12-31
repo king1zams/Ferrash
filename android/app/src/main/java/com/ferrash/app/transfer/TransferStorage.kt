@@ -130,6 +130,13 @@ interface TransferDestinationStorage {
 
     fun availableFreeBytes(): Long = Long.MAX_VALUE
 
+    /**
+     * Returns the UTF-8 byte length of the actual destination base directory path used by this
+     * storage backend (MediaStore Downloads/Ferrash, SAF tree path, or concrete directory) for
+     * pre-approval `PATH_MAX` validation (T3 / R8).
+     */
+    fun destinationBasePathByteLength(): Int = 0
+
     fun checkSufficientStorage(requiredBytes: Long) {
         if (requiredBytes < 0L) {
             throw FerrashProtocolV2Exception(
@@ -222,6 +229,11 @@ class DirectoryTransferStorage(
     override fun availableFreeBytes(): Long {
         if (!baseDir.exists()) baseDir.mkdirs()
         return baseDir.usableSpace.takeIf { it > 0L } ?: Long.MAX_VALUE
+    }
+
+    override fun destinationBasePathByteLength(): Int {
+        return runCatching { baseDir.canonicalPath }.getOrElse { baseDir.absolutePath }
+            .toByteArray(Charsets.UTF_8).size
     }
 
     override fun findExistingConflicts(fileNames: List<String>): List<String> {
@@ -407,6 +419,25 @@ class AndroidTransferStorage(
         val statDir = Environment.getExternalStorageDirectory() ?: context.noBackupFilesDir
         StatFs(statDir.absolutePath).availableBytes
     }.getOrDefault(Long.MAX_VALUE)
+
+    override fun destinationBasePathByteLength(): Int {
+        val treeUri = customTreeUriProvider()
+        if (treeUri != null) {
+            val resolved = runCatching {
+                val raw = Uri.decode(treeUri.lastPathSegment ?: treeUri.path ?: treeUri.toString())
+                val rel = raw.substringAfter(':', raw).trimStart('/')
+                "/storage/emulated/0/$rel"
+            }.getOrElse { Uri.decode(treeUri.toString()) }
+            return resolved.toByteArray(Charsets.UTF_8).size
+        }
+        val downloadsPath = runCatching {
+            File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "Ferrash"
+            ).absolutePath
+        }.getOrElse { "/storage/emulated/0/Download/Ferrash" }
+        return downloadsPath.toByteArray(Charsets.UTF_8).size
+    }
 
     override fun findExistingConflicts(fileNames: List<String>): List<String> =
         findExistingConflictsWithPaths(fileNames.map { it to null })

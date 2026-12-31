@@ -703,10 +703,12 @@ object V2TransferEngine {
         val summaryName = summarizeFileNames(files.map { it.name })
         val totalBytes = offer.totalBytes
         val policy = ctx.policyProvider()
+        val storage = ctx.storageProvider()
 
-        // Pre-approval manifest collision, Unicode normalization, file-vs-dir, & path length validation (F12).
+        // Pre-approval manifest collision, 255B component, Unicode NFC, file-vs-dir, & real destination PATH_MAX validation (F12 / T3).
         val manifestCollisionErr = ProtocolConstants.validateManifestPathsAndCollisions(
-            files.map { it.name to it.relativePath }
+            entries = files.map { it.name to it.relativePath },
+            basePathByteLength = storage.destinationBasePathByteLength()
         )
         if (manifestCollisionErr != null) {
             sendV2Reject(
@@ -746,7 +748,6 @@ object V2TransferEngine {
             return
         }
 
-        val storage = ctx.storageProvider()
         var diskReservation: AutoCloseable? = null
         try {
             // 2. Atomic storage capacity reservation BEFORE approval / writing (F6 / R5)

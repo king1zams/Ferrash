@@ -1956,19 +1956,38 @@ class FerrashViewModel(application: Application) : AndroidViewModel(application)
     companion object {
         internal const val DISCOVERY_STALE_TTL_MS = 180_000L
 
+        internal data class DiscoveredUpsertResult(
+            val devices: List<Device>,
+            val selectedTargetDeviceId: String?,
+            val accepted: Boolean
+        )
+
         /**
-         * Prevents a conflicting mDNS service instance claiming an existing fresh device's `deviceId`
-         * from overwriting its IP/name/candidates (R11 / F8).
+         * Prevents a conflicting mDNS announcement from overwriting an existing fresh entry's
+         * network/service identity (T2a / R11 / F8):
+         * - Rejects overwrite if `existing` is manual.
+         * - If `existing` is stale (`!isFresh`, > 180s), allows replacement so legitimate devices
+         *   that changed IP or restarted can recover cleanly.
+         * - While fresh, rejects both a different `mdnsServiceName` AND a different `ipAddress`
+         *   (even if an attacker spoofs the exact same fullname + device_id on the LAN).
          */
         internal fun shouldRejectConflictingMdnsOverwrite(
             existing: Device,
             incomingServiceName: String,
+            incomingIpAddress: String,
             isFresh: Boolean
         ): Boolean {
             if (existing.isManual) return true
             if (!isFresh) return false
             val curSvc = existing.mdnsServiceName
-            return curSvc != null && curSvc != incomingServiceName
+            if (curSvc != null && curSvc != incomingServiceName) return true
+            if (existing.ipAddress.isNotBlank() &&
+                incomingIpAddress.isNotBlank() &&
+                existing.ipAddress != incomingIpAddress
+            ) {
+                return true
+            }
+            return false
         }
 
         /**
@@ -1986,57 +2005,88 @@ class FerrashViewModel(application: Application) : AndroidViewModel(application)
             if (nowMs - lastSeenMs <= DISCOVERY_STALE_TTL_MS) return false
             return underPressure || dev.lastError != null
         }
+
+        /**
+         * Deterministic discovery upsert helper (T1 + T2a):
+         * Reads the previous timestamp BEFORE updating `lastSeenMsMap` so `isFresh` reflects
+         * the existing entry's true age, and only writes `nowMs` when the announcement is accepted.
+         */
+        internal fun applyDiscoveredUpsert(
+            currentDevices: List<Device>,
+            selectedTargetDeviceId: String?,
+            lastSeenMsMap: MutableMap<String, Long>,
+            incoming: Device,
+            incomingServiceName: String,
+            nowMs: Long
+        ): DiscoveredUpsertResult {
+            val previousLastSeenMs = lastSeenMsMap[incoming.id]
+            val underPressure = currentDevices.count { !it.isManual } >= 32
+            val freshExisting = currentDevices.filterNot { dev ->
+                shouldPruneStaleDiscovered(dev, lastSeenMsMap[dev.id], nowMs, underPressure)
+            }
+            val existing = freshExisting.find { it.id == incoming.id }
+            if (existing == null && freshExisting.count { !it.isManual } >= 64) {
+                return DiscoveredUpsertResult(freshExisting, selectedTargetDeviceId, accepted = false)
+            }
+            val isFresh = existing != null &&
+                (previousLastSeenMs == null || (nowMs - previousLastSeenMs) <= DISCOVERY_STALE_TTL_MS)
+            if (existing != null &&
+                shouldRejectConflictingMdnsOverwrite(
+                    existing = existing,
+                    incomingServiceName = incomingServiceName,
+                    incomingIpAddress = incoming.ipAddress,
+                    isFresh = isFresh
+                )
+            ) {
+                return DiscoveredUpsertResult(freshExisting, selectedTargetDeviceId, accepted = false)
+            }
+            val merged = if (existing != null) {
+                val cappedCandidates = if (existing.status == ConnectionStatus.CONNECTED) {
+                    existing.candidateIps.take(4)
+                } else {
+                    incoming.candidateIps.distinct().take(4)
+                }
+                incoming.copy(
+                    ipAddress = if (existing.status == ConnectionStatus.CONNECTED) existing.ipAddress else incoming.ipAddress,
+                    candidateIps = cappedCandidates,
+                    status = existing.status,
+                    isManual = existing.isManual,
+                    certFingerprint = existing.certFingerprint,
+                    mdnsServiceName = incomingServiceName
+                )
+            } else {
+                incoming.copy(
+                    candidateIps = incoming.candidateIps.distinct().take(4),
+                    mdnsServiceName = incomingServiceName
+                )
+            }
+            lastSeenMsMap[merged.id] = nowMs
+            val others = freshExisting.filterNot { it.id == merged.id }
+            val updatedList = listOf(merged) + others
+            return DiscoveredUpsertResult(
+                devices = updatedList,
+                selectedTargetDeviceId = selectedTargetDeviceId ?: merged.id,
+                accepted = true
+            )
+        }
     }
 
     private fun handleDiscoveryEvent(event: DiscoveryEvent) {
         when (event) {
             is DiscoveryEvent.DeviceUpserted -> {
                 val nowMs = System.currentTimeMillis()
-                discoveredLastSeenMs[event.device.id] = nowMs
                 _state.update { s ->
-                    // Only prune stale (> 180s) entries under discovery-table pressure or when the entry has an error,
-                    // so healthy quiet LAN devices do not vanish after 3 idle minutes (R11 / F8).
-                    val underPressure = s.nearbyDevices.count { !it.isManual } >= 32
-                    val freshExisting = s.nearbyDevices.filterNot { dev ->
-                        shouldPruneStaleDiscovered(dev, discoveredLastSeenMs[dev.id], nowMs, underPressure)
-                    }
-                    val existing = freshExisting.find { it.id == event.device.id }
-                    // Never allow unauthenticated mDNS to exceed cap of 64 discovered devices (F8).
-                    if (existing == null && freshExisting.count { !it.isManual } >= 64) {
-                        return@update s.copy(nearbyDevices = freshExisting)
-                    }
-                    val existingLastSeen = existing?.let { discoveredLastSeenMs[it.id] }
-                    val isFresh = existingLastSeen == null || (nowMs - existingLastSeen) <= 180_000L
-                    if (existing != null &&
-                        shouldRejectConflictingMdnsOverwrite(existing, event.serviceName, isFresh)
-                    ) {
-                        return@update s.copy(nearbyDevices = freshExisting)
-                    }
-                    val merged = if (existing != null) {
-                        val cappedCandidates = if (existing.status == ConnectionStatus.CONNECTED) {
-                            existing.candidateIps.take(4)
-                        } else {
-                            event.device.candidateIps.distinct().take(4)
-                        }
-                        event.device.copy(
-                            ipAddress = if (existing.status == ConnectionStatus.CONNECTED) existing.ipAddress else event.device.ipAddress,
-                            candidateIps = cappedCandidates,
-                            status = existing.status,
-                            isManual = existing.isManual,
-                            certFingerprint = existing.certFingerprint,
-                            mdnsServiceName = event.serviceName
-                        )
-                    } else {
-                        event.device.copy(
-                            candidateIps = event.device.candidateIps.distinct().take(4),
-                            mdnsServiceName = event.serviceName
-                        )
-                    }
-                    val others = freshExisting.filterNot { it.id == merged.id }
-                    val updatedList = listOf(merged) + others
+                    val res = applyDiscoveredUpsert(
+                        currentDevices = s.nearbyDevices,
+                        selectedTargetDeviceId = s.selectedTargetDeviceId,
+                        lastSeenMsMap = discoveredLastSeenMs,
+                        incoming = event.device,
+                        incomingServiceName = event.serviceName,
+                        nowMs = nowMs
+                    )
                     s.copy(
-                        nearbyDevices = updatedList,
-                        selectedTargetDeviceId = s.selectedTargetDeviceId ?: merged.id
+                        nearbyDevices = res.devices,
+                        selectedTargetDeviceId = res.selectedTargetDeviceId
                     )
                 }
             }

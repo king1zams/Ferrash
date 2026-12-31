@@ -513,11 +513,11 @@ class SecurityRound2Test {
 
         assertTrue(
             "Different mDNS service claiming same device_id must not overwrite fresh Discovered entry",
-            FerrashViewModel.shouldRejectConflictingMdnsOverwrite(existing, "Ferrash-spoof", isFresh = true)
+            FerrashViewModel.shouldRejectConflictingMdnsOverwrite(existing, "Ferrash-spoof", "192.168.1.99", isFresh = true)
         )
         assertFalse(
-            "Same mDNS service refresh must be allowed",
-            FerrashViewModel.shouldRejectConflictingMdnsOverwrite(existing, "Ferrash-legit", isFresh = true)
+            "Same mDNS service and same IP refresh must be allowed",
+            FerrashViewModel.shouldRejectConflictingMdnsOverwrite(existing, "Ferrash-legit", "192.168.1.25", isFresh = true)
         )
         // Idle healthy LAN device > 180s ago MUST NOT be pruned when not under pressure!
         val oldTs = now - 240_000L
@@ -534,6 +534,225 @@ class SecurityRound2Test {
         assertTrue(MdnsDiscoveryManager.isAllowedDiscoveryAddress(InetAddress.getByName("169.254.10.20")))
         assertTrue(MdnsDiscoveryManager.isAllowedDiscoveryAddress(InetAddress.getByName("192.168.1.25")))
         assertFalse(MdnsDiscoveryManager.isAllowedDiscoveryAddress(InetAddress.getByName("8.8.8.8")))
+    }
+
+    @Test
+    fun t1_isFreshReadsOldTimestampBeforeUpdatingAndAllowsExpiredReplacement() {
+        val lastSeen = mutableMapOf<String, Long>()
+        val initial = Device(
+            id = "peer-t1",
+            name = "Desktop-Legit",
+            deviceType = DeviceType.WINDOWS,
+            ipAddress = "192.168.1.25",
+            candidateIps = listOf("192.168.1.25"),
+            port = 53317,
+            status = ConnectionStatus.DISCOVERED,
+            isManual = false
+        )
+
+        // 1. First discovery at t = 1_000_000L
+        val r1 = FerrashViewModel.applyDiscoveredUpsert(
+            currentDevices = emptyList(),
+            selectedTargetDeviceId = null,
+            lastSeenMsMap = lastSeen,
+            incoming = initial,
+            incomingServiceName = "Ferrash-legit",
+            nowMs = 1_000_000L
+        )
+        assertTrue(r1.accepted)
+        assertEquals(1_000_000L, lastSeen["peer-t1"])
+
+        // 2. Conflicting announcement at +60s (fresh) MUST be rejected and MUST NOT mutate lastSeen
+        val spoof = initial.copy(
+            name = "Attacker-PC",
+            ipAddress = "192.168.1.99",
+            candidateIps = listOf("192.168.1.99")
+        )
+        val r2 = FerrashViewModel.applyDiscoveredUpsert(
+            currentDevices = r1.devices,
+            selectedTargetDeviceId = r1.selectedTargetDeviceId,
+            lastSeenMsMap = lastSeen,
+            incoming = spoof,
+            incomingServiceName = "Ferrash-spoof",
+            nowMs = 1_060_000L
+        )
+        assertFalse("Fresh entry must not be overwritten by conflicting service", r2.accepted)
+        assertEquals("192.168.1.25", r2.devices.single().ipAddress)
+        assertEquals("Ferrash-legit", r2.devices.single().mdnsServiceName)
+        assertEquals("Rejected announcement must not refresh lastSeenMs", 1_000_000L, lastSeen["peer-t1"])
+
+        // 3. After stale TTL (> 180s), legit replacement announcement MUST replace stale entry
+        val movedLegit = initial.copy(
+            name = "Desktop-Legit-New",
+            ipAddress = "192.168.1.42",
+            candidateIps = listOf("192.168.1.42")
+        )
+        val r3 = FerrashViewModel.applyDiscoveredUpsert(
+            currentDevices = r2.devices,
+            selectedTargetDeviceId = r2.selectedTargetDeviceId,
+            lastSeenMsMap = lastSeen,
+            incoming = movedLegit,
+            incomingServiceName = "Ferrash-legit-restarted",
+            nowMs = 1_200_000L
+        )
+        assertTrue("Stale (> 180s) entry must be replaced by legit announcement", r3.accepted)
+        assertEquals("192.168.1.42", r3.devices.single().ipAddress)
+        assertEquals("Ferrash-legit-restarted", r3.devices.single().mdnsServiceName)
+        assertEquals(1_200_000L, lastSeen["peer-t1"])
+    }
+
+    @Test
+    fun t2a_sameFullnameDifferentIpRejectedWhileFreshAndRecoversAfterExpiry() {
+        val lastSeen = mutableMapOf<String, Long>()
+        val initial = Device(
+            id = "peer-t2a",
+            name = "Desktop-PC",
+            deviceType = DeviceType.WINDOWS,
+            ipAddress = "192.168.1.25",
+            candidateIps = listOf("192.168.1.25"),
+            port = 53317,
+            status = ConnectionStatus.DISCOVERED,
+            isManual = false
+        )
+
+        val r1 = FerrashViewModel.applyDiscoveredUpsert(
+            currentDevices = emptyList(),
+            selectedTargetDeviceId = null,
+            lastSeenMsMap = lastSeen,
+            incoming = initial,
+            incomingServiceName = "Ferrash-same-name",
+            nowMs = 2_000_000L
+        )
+        assertTrue(r1.accepted)
+
+        // Attacker uses the EXACT SAME device_id AND mdnsServiceName, but different IP while fresh (+60s)
+        val spoofSameName = initial.copy(
+            ipAddress = "192.168.1.99",
+            candidateIps = listOf("192.168.1.99")
+        )
+        val r2 = FerrashViewModel.applyDiscoveredUpsert(
+            currentDevices = r1.devices,
+            selectedTargetDeviceId = r1.selectedTargetDeviceId,
+            lastSeenMsMap = lastSeen,
+            incoming = spoofSameName,
+            incomingServiceName = "Ferrash-same-name",
+            nowMs = 2_060_000L
+        )
+        assertFalse("Same service name with different IP must be rejected while fresh", r2.accepted)
+        assertEquals("192.168.1.25", r2.devices.single().ipAddress)
+        assertEquals(2_000_000L, lastSeen["peer-t2a"])
+
+        // Once expired (> 180s), a legitimate peer that changed IP recovers cleanly
+        val legitNewIp = initial.copy(
+            ipAddress = "192.168.1.88",
+            candidateIps = listOf("192.168.1.88")
+        )
+        val r3 = FerrashViewModel.applyDiscoveredUpsert(
+            currentDevices = r2.devices,
+            selectedTargetDeviceId = r2.selectedTargetDeviceId,
+            lastSeenMsMap = lastSeen,
+            incoming = legitNewIp,
+            incomingServiceName = "Ferrash-same-name",
+            nowMs = 2_200_000L
+        )
+        assertTrue("Expired (> 180s) entry must allow IP recovery for legit peer", r3.accepted)
+        assertEquals("192.168.1.88", r3.devices.single().ipAddress)
+        assertEquals(2_200_000L, lastSeen["peer-t2a"])
+    }
+
+    @Test
+    fun t3_androidRealBasePathAnd255ByteComponentEnforcedBeforeApproval(): Unit = runBlocking {
+        val dir = Files.createTempDirectory("ferrash-t3-path").toFile()
+        try {
+            val realStorage = DirectoryTransferStorage(dir)
+            val realBaseLen = realStorage.destinationBasePathByteLength()
+            assertTrue("Real base path byte length must reflect actual directory", realBaseLen >= dir.absolutePath.toByteArray(Charsets.UTF_8).size)
+
+            // 1. 600-byte CJK filename (200 code points <= 200 scalar cap, but 600 UTF-8 bytes > 255B ext4/F2FS limit) -> REJECTED!
+            val cjk600 = "\u6F22".repeat(200)
+            assertEquals(600, cjk600.toByteArray(Charsets.UTF_8).size)
+            val cjkErr = ProtocolConstants.validateManifestPathsAndCollisions(
+                entries = listOf(cjk600 to null),
+                basePathByteLength = realBaseLen
+            )
+            assertNotNull("600-byte CJK filename must be rejected before approval", cjkErr)
+            assertTrue(cjkErr!!.contains("255"))
+
+            // 2. Normal Indonesian/Unicode filenames & deep legitimate folders (> 240 chars) -> ACCEPTED!
+            val deepLegitRel = "arsip_proyek_2026/divisi_keuangan_jakarta/laporan_triwulan_keempat/" +
+                "dokumen_audit_internal_resmi/lampiran_foto_kegiatan_lapangan/subbagian_operasional/" +
+                "berkas_final_terverifikasi/rekapitulasi_semester_dua_tahun_anggaran/" +
+                "Laporan Keuangan — Kafe Éclair 日本語.pdf"
+            assertTrue("Test path must exceed legacy 240-char cap", deepLegitRel.length > 240)
+            assertNull(
+                "Normal Unicode filename & deep legitimate folder must be accepted",
+                ProtocolConstants.validateManifestPathsAndCollisions(
+                    entries = listOf("Laporan Keuangan — Kafe Éclair 日本語.pdf" to deepLegitRel),
+                    basePathByteLength = realBaseLen
+                )
+            )
+
+            // 3. Relative path that pushes real destination base path over 4000 bytes -> REJECTED BEFORE APPROVAL!
+            val deepBaseStorage = object : TransferDestinationStorage {
+                override fun availableFreeBytes(): Long = Long.MAX_VALUE
+                override fun destinationBasePathByteLength(): Int = 3850
+                override fun findExistingConflicts(fileNames: List<String>): List<String> = emptyList()
+                override fun createTempPart(): TempPartHandle = throw UnsupportedOperationException()
+                override fun commitTempFile(tempPart: TempPartHandle, fileName: String, resolution: ConflictResolution, relativePath: String?): String = ""
+            }
+            val rel200 = "${"a".repeat(90)}/${"b".repeat(90)}/notes.txt" // ~191 bytes; 3850 + 1 + 191 = 4042 > 4000
+            val srvId = FerrashTls.generateIdentity("srv-t3")
+            val serverSocket = FerrashTls.createServerSocket(srvId, 0)
+            val port = serverSocket.localPort
+            try {
+                var approvalCalled = false
+                val srvJob = launch(Dispatchers.IO) {
+                    val sock = serverSocket.accept() as SSLSocket
+                    sock.startHandshake()
+                    val input = DataInputStream(BufferedInputStream(sock.inputStream))
+                    val output = BufferedOutputStream(sock.outputStream)
+                    val offer = IncomingOfferPayload(
+                        transferId = "tx-t3-overflow",
+                        senderId = "sender-t3",
+                        senderName = "SenderT3",
+                        senderType = DeviceType.WINDOWS,
+                        senderIp = "127.0.0.1",
+                        senderFingerprint = null,
+                        authenticatedFingerprint = null,
+                        files = listOf(TransferFileMeta("notes.txt", 16L, rel200))
+                    )
+                    TransferReceiver.handleIncomingTransfer(
+                        socket = sock,
+                        input = input,
+                        output = output,
+                        offer = offer,
+                        receiveReady = true,
+                        storage = deepBaseStorage,
+                        cancelHandle = TransferCancelHandle(),
+                        onEvent = { ev ->
+                            if (ev is TransferEvent.IncomingOffer) {
+                                approvalCalled = true
+                                ev.handle.decision.complete(IncomingApproval(accepted = true))
+                            }
+                        }
+                    )
+                    runCatching { sock.close() }
+                }
+
+                val cliConn = FerrashTls.connectTls("127.0.0.1", port, 3000, 3000, srvId.fingerprintHex)
+                val cliIn = DataInputStream(BufferedInputStream(cliConn.socket.inputStream))
+                val frame = FerrashProtocol.readWireFrame(cliIn, ByteArray(2048))
+                val decision = (frame as com.ferrash.app.network.WireFrame.Json).message as ProtocolMessage.TransferDecision
+                assertFalse("Oversized absolute path must be rejected before transfer begins", decision.accepted)
+                assertFalse("Approval callback must NOT be invoked when path precheck fails", approvalCalled)
+                cliConn.socket.close()
+                srvJob.join()
+            } finally {
+                serverSocket.close()
+            }
+        } finally {
+            dir.deleteRecursively()
+        }
     }
 
     @Test
