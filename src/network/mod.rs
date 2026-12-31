@@ -27,7 +27,9 @@ use crate::network::diagnostics::{
     classify_ferrash_error, connect_and_handshake_with_diagnostics, run_read_only_diagnostics,
     ConnectionDiagnostic, DiagnosticErrorCode, TechnicalDiagnosticDetails,
 };
-use crate::network::discovery::{DiscoveryEvent, DiscoveryService};
+use crate::network::discovery::{
+    DiscoveryEvent, DiscoveryService, DISCOVERY_EVENT_CHANNEL_CAP,
+};
 use crate::network::protocol_v2::{FileEntryV2, PREFERRED_CHUNK_BYTES};
 use crate::network::resume::{
     OutboundResumeStatus, OutboundResumeStore, PersistedOutboundResume, ResumeStore,
@@ -537,7 +539,7 @@ impl NetworkManager {
                         direction: crate::models::transfer::TransferDirection::Sent,
                         peer_name: target_name,
                         summary_name: files.first().map(|f| f.name.clone()).unwrap_or_default(),
-                        total_bytes: files.iter().map(|f| f.size_bytes).sum(),
+                        total_bytes: files.iter().fold(0u64, |acc, f| acc.saturating_add(f.size_bytes)),
                         error: diag.title,
                     });
                     if let Ok(mut guard) = registry.lock() {
@@ -935,8 +937,8 @@ impl NetworkManager {
         }
     }
 
-    fn spawn_discovery_forwarder(&self) -> mpsc::UnboundedSender<DiscoveryEvent> {
-        let (tx, mut rx) = mpsc::unbounded_channel();
+    fn spawn_discovery_forwarder(&self) -> mpsc::Sender<DiscoveryEvent> {
+        let (tx, mut rx) = mpsc::channel(DISCOVERY_EVENT_CHANNEL_CAP);
         let out = self.event_tx.clone();
         if let Some(rt) = self.runtime.as_ref() {
             rt.spawn(async move {

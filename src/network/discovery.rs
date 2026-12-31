@@ -18,6 +18,11 @@ use std::net::IpAddr;
 use tokio::runtime::Handle;
 use tokio::sync::{mpsc, watch};
 
+/// Bounded discovery channel capacity to prevent mDNS flood memory exhaustion (F8).
+pub const DISCOVERY_EVENT_CHANNEL_CAP: usize = 128;
+/// Maximum candidate IPs stored per discovered device (F8).
+pub const MAX_CANDIDATE_IPS_PER_DEVICE: usize = 4;
+
 /// Event hasil mDNS discovery yang dikirim ke UI thread.
 #[derive(Debug, Clone)]
 pub enum DiscoveryEvent {
@@ -117,12 +122,12 @@ impl DiscoveryService {
         }
     }
 
-    /// Memulai background task async untuk mendengarkan perangkat Ferrash lain di LAN.
+    /// Memulai background task async untuk mendengarkan perangkat Ferrash lain di LAN (bounded channel — F8).
     pub fn start_browsing(
         &mut self,
         runtime: &Handle,
         local_device_id: String,
-        event_tx: mpsc::UnboundedSender<DiscoveryEvent>,
+        event_tx: mpsc::Sender<DiscoveryEvent>,
         repaint_ctx: Option<egui::Context>,
     ) -> Result<(), String> {
         self.stop_browsing();
@@ -138,7 +143,7 @@ impl DiscoveryService {
         let (stop_tx, mut stop_rx) = watch::channel(false);
         self.browse_stop_tx = Some(stop_tx);
 
-        let _ = event_tx.send(DiscoveryEvent::StatusChanged {
+        let _ = event_tx.try_send(DiscoveryEvent::StatusChanged {
             scanning: true,
             message: "Scanning local network via mDNS...".to_string(),
         });
@@ -161,20 +166,20 @@ impl DiscoveryService {
                         match ev {
                             ServiceEvent::ServiceResolved(info) => {
                                 if let Some(device) = parse_resolved_service(&info, &local_device_id) {
-                                    let _ = event_tx.send(DiscoveryEvent::DeviceUpserted(device));
+                                    let _ = event_tx.try_send(DiscoveryEvent::DeviceUpserted(device));
                                     if let Some(ctx) = &repaint_ctx {
                                         ctx.request_repaint();
                                     }
                                 }
                             }
                             ServiceEvent::ServiceRemoved(_ty, fullname) => {
-                                let _ = event_tx.send(DiscoveryEvent::DeviceRemoved { fullname });
+                                let _ = event_tx.try_send(DiscoveryEvent::DeviceRemoved { fullname });
                                 if let Some(ctx) = &repaint_ctx {
                                     ctx.request_repaint();
                                 }
                             }
                             ServiceEvent::SearchStarted(_) => {
-                                let _ = event_tx.send(DiscoveryEvent::StatusChanged {
+                                let _ = event_tx.try_send(DiscoveryEvent::StatusChanged {
                                     scanning: true,
                                     message: "Listening for nearby Ferrash devices".to_string(),
                                 });
@@ -183,7 +188,7 @@ impl DiscoveryService {
                                 }
                             }
                             ServiceEvent::SearchStopped(_) => {
-                                let _ = event_tx.send(DiscoveryEvent::StatusChanged {
+                                let _ = event_tx.try_send(DiscoveryEvent::StatusChanged {
                                     scanning: false,
                                     message: "Discovery paused".to_string(),
                                 });
@@ -268,22 +273,35 @@ fn parse_resolved_service(info: &ServiceInfo, local_device_id: &str) -> Option<D
         .map(DeviceType::from_protocol_str)
         .unwrap_or(DeviceType::Other);
 
-    let Some(preferred_ip) = select_preferred_ip(info) else {
+    let local_v6_prefixes = local_ipv6_slash64_prefixes();
+    let allowed_addrs: Vec<IpAddr> = info
+        .get_addresses()
+        .iter()
+        .copied()
+        .filter(|a| is_allowed_discovery_ip(*a, &local_v6_prefixes))
+        .collect();
+
+    let Some(preferred_ip) = select_preferred_ip_from_slice(&allowed_addrs) else {
         log_security_or_net(
             "Discovery",
             "DISCOVERY_FAILURE",
             &[
                 ("device_id", &device_id),
-                ("reason", "no_routable_ip_address"),
+                ("reason", "no_allowed_lan_ip_address"),
             ],
         );
         return None;
     };
 
-    let all_addrs: Vec<String> = info.get_addresses().iter().map(|a| a.to_string()).collect();
+    let all_addrs: Vec<String> = allowed_addrs.iter().map(|a| a.to_string()).collect();
     let ordered_candidates: Vec<String> =
         crate::network::diagnostics::parse_and_order_candidates(&all_addrs, port)
-            .map(|list| list.into_iter().map(|c| c.raw).collect())
+            .map(|list| {
+                list.into_iter()
+                    .map(|c| c.raw)
+                    .take(MAX_CANDIDATE_IPS_PER_DEVICE)
+                    .collect()
+            })
             .unwrap_or_else(|_| vec![preferred_ip.to_string()]);
     let receive_ready = info
         .get_property_val_str("ready")
@@ -320,10 +338,67 @@ fn parse_resolved_service(info: &ServiceInfo, local_device_id: &str) -> Option<D
     })
 }
 
-/// Selects the best routable non-loopback IPv4 or IPv6 address from mDNS ServiceInfo.
-fn select_preferred_ip(info: &ServiceInfo) -> Option<IpAddr> {
-    let addrs: Vec<IpAddr> = info.get_addresses().iter().copied().collect();
-    select_preferred_ip_from_slice(&addrs)
+/// Returns local host IPv6 `/64` prefixes so on-link residential IPv6 peers are permitted
+/// while external public IPv6 targets (SSRF/port-scan oracle) are rejected from mDNS discovery (F8).
+pub fn local_ipv6_slash64_prefixes() -> Vec<[u16; 4]> {
+    let Ok(ifaces) = local_ip_address::list_afinet_netifas() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (_name, ip) in ifaces {
+        if let IpAddr::V6(v6) = ip {
+            if !v6.is_loopback() && !v6.is_unspecified() && (v6.segments()[0] & 0xffc0) != 0xfe80 {
+                let s = v6.segments();
+                let prefix = [s[0], s[1], s[2], s[3]];
+                if !out.contains(&prefix) {
+                    out.push(prefix);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Validates whether an mDNS-advertised IP is permitted for automatic discovery (F8).
+/// Strictly rejects loopback, unspecified, multicast, broadcast, bare link-local IPv6,
+/// public IPv4, and off-link public IPv6 to prevent SSRF / LAN-oracle poisoning.
+/// (Explicit user-entered manual IPs bypass this filter.)
+pub fn is_allowed_discovery_ip(addr: IpAddr, local_v6_prefixes: &[[u16; 4]]) -> bool {
+    match addr {
+        IpAddr::V4(v4) => {
+            if v4.is_loopback()
+                || v4.is_unspecified()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+            {
+                return false;
+            }
+            let o = v4.octets();
+            let is_cgnat = o[0] == 100 && (64..=127).contains(&o[1]);
+            v4.is_private() || v4.is_link_local() || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
+                return false;
+            }
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_allowed_discovery_ip(IpAddr::V4(mapped_v4), local_v6_prefixes);
+            }
+            let segs = v6.segments();
+            // Reject bare link-local fe80::/10 and documentation 2001:db8::/32.
+            if (segs[0] & 0xffc0) == 0xfe80 || (segs[0] == 0x2001 && segs[1] == 0x0db8) {
+                return false;
+            }
+            // Allow ULA fc00::/7 (private LAN / Tailscale)
+            if (segs[0] & 0xfe00) == 0xfc00 {
+                return true;
+            }
+            // Allow global IPv6 ONLY if on the same local /64 LAN prefix.
+            let prefix = [segs[0], segs[1], segs[2], segs[3]];
+            local_v6_prefixes.contains(&prefix)
+        }
+    }
 }
 
 /// Priority:

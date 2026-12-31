@@ -39,6 +39,8 @@ import javax.net.ssl.SSLSocket
  */
 object TransferReceiver {
     private const val APPROVAL_POLL_SLICE_MS = 200
+    const val PROGRESS_WINDOW_MS = 15_000L
+    const val MIN_PROGRESS_BYTES_PER_WINDOW = 16L * 1024L
 
     suspend fun handleIncomingTransfer(
         socket: SSLSocket,
@@ -51,13 +53,38 @@ object TransferReceiver {
         onEvent: (TransferEvent) -> Unit,
         receivePolicy: ReceivePolicy? = null,
         onAutoAccepted: (senderName: String, summaryName: String) -> Unit = { _, _ -> },
-        onFingerprintMismatch: (senderName: String) -> Unit = {}
+        onFingerprintMismatch: (senderName: String) -> Unit = {},
+        progressWindowMs: Long = PROGRESS_WINDOW_MS,
+        minProgressBytesPerWindow: Long = MIN_PROGRESS_BYTES_PER_WINDOW
     ) = withContext(Dispatchers.IO) {
         val fileNames = offer.files.map { it.name }
         val fileEntries = offer.files.map { it.name to it.relativePath }
         val summaryName = summarizeFileNames(fileNames)
         val totalFiles = offer.files.size
-        val totalBytes = offer.files.sumOf { it.sizeBytes }
+
+        // Checked total size accumulation (fixes F1 signed Long wrap & disk-check bypass).
+        var totalBytes = 0L
+        for (meta in offer.files) {
+            if (meta.sizeBytes < 0L || meta.sizeBytes > ProtocolConstants.MAX_FILE_SIZE_BYTES ||
+                Long.MAX_VALUE - totalBytes < meta.sizeBytes
+            ) {
+                val reason = "Invalid or overflowing transfer size."
+                runCatching {
+                    FerrashProtocol.writeJsonFrame(
+                        output,
+                        ProtocolMessage.TransferDecision(
+                            transferId = offer.transferId,
+                            accepted = false,
+                            reason = reason
+                        )
+                    )
+                }
+                FerrashTls.closeGracefully(socket)
+                emitFailed(onEvent, offer, summaryName, 0L, reason)
+                return@withContext
+            }
+            totalBytes += meta.sizeBytes
+        }
 
         val effectiveReady = receivePolicy?.receiveReady ?: receiveReady
         if (!effectiveReady) {
@@ -75,8 +102,18 @@ object TransferReceiver {
             return@withContext
         }
 
-        // Pre-validate relative paths & storage capacity before user approval (V1-03)
+        // Pre-validate relative paths, 255B components, batch collisions, actual destination PATH_MAX, & storage before approval (V1-03, F12, T3)
         try {
+            val collisionErr = ProtocolConstants.validateManifestPathsAndCollisions(
+                entries = fileEntries,
+                basePathByteLength = storage.destinationBasePathByteLength()
+            )
+            if (collisionErr != null) {
+                throw FerrashProtocolV2Exception(
+                    com.ferrash.app.network.FerrashErrorCode.INVALID_PATH_OR_FILENAME,
+                    collisionErr
+                )
+            }
             for (meta in offer.files) {
                 parseSafeRelativeSubdirs(meta.name, meta.relativePath)
             }
@@ -289,6 +326,8 @@ object TransferReceiver {
                 try {
                     val fileOutStream = directTarget?.openOutputStream() ?: tempPart!!.openOutputStream()
                     fileOutStream.use { fileOut ->
+                        var progressWindowStartMs = System.currentTimeMillis()
+                        var progressWindowBytes = 0L
                         loop@ while (true) {
                             if (cancelHandle.cancelled.get()) {
                                 sendCancelSafely(output, offer.transferId, "Transfer cancelled by receiver.")
@@ -296,13 +335,61 @@ object TransferReceiver {
                                 return@withContext
                             }
 
-                            when (val frame = FerrashProtocol.readWireFrame(input, chunkBuf)) {
+                            val nowBeforeRead = System.currentTimeMillis()
+                            val elapsedMs = nowBeforeRead - progressWindowStartMs
+                            if (fileStart.sizeBytes > 0L &&
+                                fileReceived < fileStart.sizeBytes &&
+                                elapsedMs >= progressWindowMs &&
+                                progressWindowBytes < minProgressBytesPerWindow
+                            ) {
+                                emitFailed(
+                                    onEvent, offer, summaryName, totalBytes,
+                                    "Transfer stalled: slow-drip progress below minimum rate."
+                                )
+                                return@withContext
+                            }
+                            val remainingWindowMs = (progressWindowMs - elapsedMs).coerceAtLeast(1L)
+                            socket.soTimeout = remainingWindowMs.coerceAtMost(STREAM_IO_TIMEOUT_MS.toLong()).toInt()
+
+                            val frame = try {
+                                FerrashProtocol.readWireFrame(input, chunkBuf)
+                            } catch (e: SocketTimeoutException) {
+                                val waitedMs = System.currentTimeMillis() - progressWindowStartMs
+                                if (fileStart.sizeBytes > 0L &&
+                                    fileReceived < fileStart.sizeBytes &&
+                                    waitedMs >= progressWindowMs &&
+                                    progressWindowBytes < minProgressBytesPerWindow
+                                ) {
+                                    emitFailed(
+                                        onEvent, offer, summaryName, totalBytes,
+                                        "Transfer stalled: slow-drip progress below minimum rate."
+                                    )
+                                    return@withContext
+                                }
+                                throw e
+                            }
+
+                            when (frame) {
                                 is WireFrame.Chunk -> {
                                     fileReceived += frame.length
                                     if (fileReceived > fileStart.sizeBytes) {
                                         emitFailed(
                                             onEvent, offer, summaryName, totalBytes,
                                             "Ukuran data melebihi metadata yang dideklarasikan untuk '${fileStart.fileName}'."
+                                        )
+                                        return@withContext
+                                    }
+                                    progressWindowBytes += frame.length
+                                    val nowAfterChunk = System.currentTimeMillis()
+                                    if (progressWindowBytes >= minProgressBytesPerWindow) {
+                                        progressWindowStartMs = nowAfterChunk
+                                        progressWindowBytes = 0L
+                                    } else if (nowAfterChunk - progressWindowStartMs >= progressWindowMs &&
+                                        fileReceived < fileStart.sizeBytes
+                                    ) {
+                                        emitFailed(
+                                            onEvent, offer, summaryName, totalBytes,
+                                            "Transfer stalled: slow-drip progress below minimum rate."
                                         )
                                         return@withContext
                                     }
@@ -475,8 +562,10 @@ object TransferReceiver {
         onEvent: (TransferEvent) -> Unit
     ): IncomingApproval? = coroutineScope {
         val conflicts = storage.findExistingConflictsWithPaths(fileEntries)
-        val displayFp = offer.authenticatedFingerprint ?: offer.senderFingerprint
-        val shortFp = ProtocolConstants.formatShortFingerprint(displayFp)
+        // Never display attacker-claimed JSON senderFingerprint as verification code (fixes F4).
+        val shortFp = offer.authenticatedFingerprint?.let {
+            ProtocolConstants.formatShortFingerprint(it)
+        } ?: "UNVERIFIED"
 
         val uiRequest = IncomingTransferRequest(
             id = offer.transferId,
@@ -486,7 +575,7 @@ object TransferReceiver {
             senderIp = offer.senderIp,
             senderFingerprintShort = shortFp,
             authenticatedFingerprint = offer.authenticatedFingerprint,
-            files = offer.files.map { IncomingFileItem(it.name, it.sizeBytes) },
+            files = offer.files.map { IncomingFileItem(it.relativePath ?: it.name, it.sizeBytes) },
             conflictingFiles = conflicts,
             selectedConflictResolution = defaultResolution,
             trustSender = false

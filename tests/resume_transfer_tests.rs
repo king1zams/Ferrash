@@ -671,19 +671,19 @@ async fn scenario_12_multiple_consecutive_resumes_10_50_90_100() {
     let rec = store
         .create_session(&key, manifest_sha.clone(), dst_dir.clone(), ConflictResolution::Rename, std::slice::from_ref(&entry), std::slice::from_ref(&part_path))
         .unwrap();
-    let v1 = store.validate_and_hash_partial(&key, &rec.resume_token, &manifest_sha, 0, payload.len() as u64, false).unwrap();
+    let v1 = store.validate_and_hash_partial_in_root(&key, &rec.resume_token, &manifest_sha, 0, payload.len() as u64, false, &dst_dir).unwrap();
     assert_eq!(v1.resume_offset, 120_000);
     assert_eq!(v1.prefix_sha256, sha256_hex(&payload[..120_000]));
 
     // Stage 2 (append to 50%, interrupt again)
     std::fs::write(&part_path, &payload[..600_000]).unwrap();
-    let v2 = store.validate_and_hash_partial(&key, &rec.resume_token, &manifest_sha, 0, payload.len() as u64, false).unwrap();
+    let v2 = store.validate_and_hash_partial_in_root(&key, &rec.resume_token, &manifest_sha, 0, payload.len() as u64, false, &dst_dir).unwrap();
     assert_eq!(v2.resume_offset, 600_000);
     assert_eq!(v2.prefix_sha256, sha256_hex(&payload[..600_000]));
 
     // Stage 3 (append to 90%, interrupt again)
     std::fs::write(&part_path, &payload[..1_080_000]).unwrap();
-    let v3 = store.validate_and_hash_partial(&key, &rec.resume_token, &manifest_sha, 0, payload.len() as u64, false).unwrap();
+    let v3 = store.validate_and_hash_partial_in_root(&key, &rec.resume_token, &manifest_sha, 0, payload.len() as u64, false, &dst_dir).unwrap();
     assert_eq!(v3.resume_offset, 1_080_000);
     assert_eq!(v3.prefix_sha256, sha256_hex(&payload[..1_080_000]));
 

@@ -28,6 +28,7 @@ import com.ferrash.app.domain.TransferStatus
 import com.ferrash.app.network.ConnectionEvent
 import com.ferrash.app.network.FerrashConnection
 import com.ferrash.app.network.FerrashErrorCode
+import com.ferrash.app.network.FerrashProtocol
 import com.ferrash.app.network.FerrashTls
 import com.ferrash.app.network.FerrashTlsServer
 import com.ferrash.app.network.IdentityStorageException
@@ -169,7 +170,10 @@ data class SettingsUiState(
     val localCertFingerprint: String = "",
     val localPairingUri: String = "",
     val trustedDevices: List<TrustedDevice> = emptyList(),
-    val trustableDevices: List<Device> = emptyList()
+    val trustableDevices: List<Device> = emptyList(),
+    val identityStorageWarning: String? = null,
+    val identityNeedsRecovery: Boolean = false,
+    val hasLegacyPlaintextCoexisting: Boolean = false
 )
 
 private data class InternalAppState(
@@ -178,6 +182,9 @@ private data class InternalAppState(
     val localIpAddress: String = "",
     val localShortCode: String = "-",
     val localCertFingerprint: String = "",
+    val identityStorageWarning: String? = null,
+    val identityNeedsRecovery: Boolean = false,
+    val hasLegacyPlaintextCoexisting: Boolean = false,
     val listenerActive: Boolean = false,
     val isScanning: Boolean = false,
     val discoveryStatusText: String = "",
@@ -434,7 +441,10 @@ class FerrashViewModel(application: Application) : AndroidViewModel(application)
                 localCertFingerprint = s.localCertFingerprint,
                 localPairingUri = pairingUri,
                 trustedDevices = s.trustedDevices,
-                trustableDevices = trustable
+                trustableDevices = trustable,
+                identityStorageWarning = s.identityStorageWarning,
+                identityNeedsRecovery = s.identityNeedsRecovery,
+                hasLegacyPlaintextCoexisting = s.hasLegacyPlaintextCoexisting
             )
         }
         .distinctUntilChanged()
@@ -455,26 +465,54 @@ class FerrashViewModel(application: Application) : AndroidViewModel(application)
             val settings = _state.value.settings
             val keyStoreFile = File(appContext.filesDir, "ferrash_identity.p12")
 
+            var migrationWarning: String? = null
             val identity = try {
-                FerrashTls.loadOrGenerateIdentity(settings.deviceId, keyStoreFile)
-            } catch (e: IdentityStorageException) {
-                Log.e("Ferrash", "Persistent TLS identity error (refusing silent overwrite)", e)
+                FerrashTls.loadOrGenerateIdentity(
+                    deviceId = settings.deviceId,
+                    keyStoreFile = keyStoreFile,
+                    onLegacyMigrationWarning = {
+                        migrationWarning = str(R.string.warn_identity_plaintext_migration)
+                    }
+                )
+            } catch (e: IdentityStorageException.KeystoreUnavailable) {
+                Log.e("Ferrash", "AndroidKeyStore unavailable; refusing plaintext identity fallback", e)
+                val msg = str(R.string.err_identity_keystore_unavailable)
                 _state.update {
                     it.copy(
                         localIpAddress = ip,
                         localShortCode = "-",
+                        identityStorageWarning = msg,
+                        identityNeedsRecovery = true,
                         discoveryStatusText = str(R.string.err_init_connection),
-                        statusBannerMessage = str(R.string.err_identity_corrupted)
+                        statusBannerMessage = msg
+                    )
+                }
+                return@launch
+            } catch (e: IdentityStorageException) {
+                Log.e("Ferrash", "Persistent TLS identity error (refusing silent overwrite)", e)
+                val msg = str(R.string.err_identity_corrupted)
+                _state.update {
+                    it.copy(
+                        localIpAddress = ip,
+                        localShortCode = "-",
+                        identityStorageWarning = msg,
+                        identityNeedsRecovery = true,
+                        discoveryStatusText = str(R.string.err_init_connection),
+                        statusBannerMessage = msg
                     )
                 }
                 return@launch
             } catch (e: Exception) {
                 Log.e("Ferrash", "Failed to initialize TLS identity", e)
+                val msg = str(R.string.err_identity_corrupted)
                 _state.update {
                     it.copy(
                         localIpAddress = ip,
                         localShortCode = "-",
-                        discoveryStatusText = str(R.string.err_init_connection)
+                        identityStorageWarning = msg,
+                        identityNeedsRecovery = true,
+                        discoveryStatusText = str(R.string.err_init_connection),
+                        statusBannerMessage = msg
                     )
                 }
                 return@launch
@@ -499,6 +537,15 @@ class FerrashViewModel(application: Application) : AndroidViewModel(application)
                     canResume = true
                 )
             }
+            val coexist = FerrashTls.hasLegacyPlaintextCoexisting(keyStoreFile)
+            val effectiveWarning = when {
+                coexist -> str(R.string.warn_identity_plaintext_coexist)
+                migrationWarning != null -> migrationWarning
+                else -> null
+            }
+            // Show recovery Reset button when migration failed (legacy .p12 without .enc),
+            // and show safe delete-plaintext action when verified .enc coexists with .p12 (R4).
+            val needsRecoveryForMigration = !coexist && migrationWarning != null
             _state.update {
                 val existingIds = it.activeTransfers.mapTo(HashSet()) { a -> a.transferId }
                 val mergedTransfers = it.activeTransfers + recoveredTransfers.filterNot { r -> r.transferId in existingIds }
@@ -506,6 +553,10 @@ class FerrashViewModel(application: Application) : AndroidViewModel(application)
                     localIpAddress = ip,
                     localCertFingerprint = identity.fingerprintHex,
                     localShortCode = identity.shortCode,
+                    identityStorageWarning = effectiveWarning,
+                    identityNeedsRecovery = needsRecoveryForMigration,
+                    hasLegacyPlaintextCoexisting = coexist,
+                    statusBannerMessage = effectiveWarning ?: it.statusBannerMessage,
                     activeTransfers = mergedTransfers
                 )
             }
@@ -515,6 +566,90 @@ class FerrashViewModel(application: Application) : AndroidViewModel(application)
                 mdnsDiscovery.start(currentLocalIdentity())
             } else {
                 _state.update { it.copy(discoveryStatusText = str(R.string.discovery_off)) }
+            }
+        }
+    }
+
+    /** Pemulihan eksplisit identitas TLS atas permintaan pengguna (membuat cadangan `.bak` & merestart stack). */
+    fun resetIdentityStorage() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val settings = _state.value.settings
+            val keyStoreFile = File(appContext.filesDir, "ferrash_identity.p12")
+            try {
+                val fresh = FerrashTls.resetAndRegenerateIdentity(settings.deviceId, keyStoreFile)
+                tlsIdentity = fresh
+                _state.update {
+                    it.copy(
+                        localCertFingerprint = fresh.fingerprintHex,
+                        localShortCode = fresh.shortCode,
+                        identityStorageWarning = null,
+                        identityNeedsRecovery = false,
+                        hasLegacyPlaintextCoexisting = false,
+                        statusBannerMessage = str(R.string.identity_reset_success)
+                    )
+                }
+                tlsServer.start(fresh, settings.port)
+                if (settings.discoveryEnabled) {
+                    mdnsDiscovery.start(currentLocalIdentity())
+                }
+            } catch (e: IdentityStorageException.KeystoreUnavailable) {
+                Log.e("Ferrash", "Identity reset failed: AndroidKeyStore unavailable", e)
+                val msg = str(R.string.err_identity_keystore_unavailable)
+                _state.update {
+                    it.copy(
+                        identityStorageWarning = msg,
+                        identityNeedsRecovery = true,
+                        statusBannerMessage = msg
+                    )
+                }
+            } catch (e: Exception) {
+                Log.e("Ferrash", "Identity reset failed", e)
+                val msg = str(R.string.err_identity_corrupted)
+                _state.update {
+                    it.copy(
+                        identityStorageWarning = msg,
+                        identityNeedsRecovery = true,
+                        statusBannerMessage = msg
+                    )
+                }
+            }
+        }
+    }
+
+    /** Menghapus file plaintext `.p12` lama HANYA setelah `.enc` terverifikasi dapat dimuat (R4). */
+    fun removeLegacyPlaintextIdentity() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val keyStoreFile = File(appContext.filesDir, "ferrash_identity.p12")
+            try {
+                val removed = FerrashTls.deleteLegacyPlaintextAfterVerifyingEncrypted(keyStoreFile)
+                if (removed) {
+                    _state.update {
+                        it.copy(
+                            identityStorageWarning = null,
+                            hasLegacyPlaintextCoexisting = false,
+                            statusBannerMessage = str(R.string.legacy_plaintext_deleted_success)
+                        )
+                    }
+                } else {
+                    val msg = str(R.string.err_legacy_plaintext_delete_failed)
+                    _state.update {
+                        it.copy(
+                            identityStorageWarning = str(R.string.warn_identity_plaintext_coexist),
+                            hasLegacyPlaintextCoexisting = true,
+                            statusBannerMessage = msg
+                        )
+                    }
+                }
+            } catch (e: Exception) {
+                Log.e("Ferrash", "Refused to delete legacy plaintext identity before verifying .enc", e)
+                val msg = str(R.string.err_legacy_plaintext_delete_failed)
+                _state.update {
+                    it.copy(
+                        identityStorageWarning = str(R.string.warn_identity_plaintext_coexist),
+                        hasLegacyPlaintextCoexisting = FerrashTls.hasLegacyPlaintextCoexisting(keyStoreFile),
+                        statusBannerMessage = msg
+                    )
+                }
             }
         }
     }
@@ -1609,14 +1744,20 @@ class FerrashViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun updateDeviceName(newName: String): String? {
-        val cleaned = newName.trim().filterNot { it.isISOControl() }
-        if (cleaned.isEmpty()) return str(R.string.err_name_empty)
-        if (cleaned.length > 64) return str(R.string.err_name_too_long)
-        val updated = _state.value.settings.copy(deviceName = cleaned)
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return str(R.string.err_name_empty)
+        if (trimmed.codePointCount(0, trimmed.length) > 64) return str(R.string.err_name_too_long)
+        // Apply identical BiDi/zero-width/control validation as peer device names (R9).
+        val validated = try {
+            FerrashProtocol.sanitizeDeviceName(trimmed)
+        } catch (_: Exception) {
+            return str(R.string.err_name_invalid_chars)
+        }
+        val updated = _state.value.settings.copy(deviceName = validated)
         _state.update { s ->
             s.copy(
                 settings = updated,
-                statusBannerMessage = str(R.string.device_renamed, cleaned)
+                statusBannerMessage = str(R.string.device_renamed, validated)
             )
         }
         persistSettingsAsync(updated)
@@ -1810,25 +1951,142 @@ class FerrashViewModel(application: Application) : AndroidViewModel(application)
 
     // EVENT HANDLERS (Discovery, TLS Server, Sender, Receiver)
 
+    private val discoveredLastSeenMs = java.util.concurrent.ConcurrentHashMap<String, Long>()
+
+    companion object {
+        internal const val DISCOVERY_STALE_TTL_MS = 180_000L
+
+        internal data class DiscoveredUpsertResult(
+            val devices: List<Device>,
+            val selectedTargetDeviceId: String?,
+            val accepted: Boolean
+        )
+
+        /**
+         * Prevents a conflicting mDNS announcement from overwriting an existing fresh entry's
+         * network/service identity (T2a / R11 / F8):
+         * - Rejects overwrite if `existing` is manual.
+         * - If `existing` is stale (`!isFresh`, > 180s), allows replacement so legitimate devices
+         *   that changed IP or restarted can recover cleanly.
+         * - While fresh, rejects both a different `mdnsServiceName` AND a different `ipAddress`
+         *   (even if an attacker spoofs the exact same fullname + device_id on the LAN).
+         */
+        internal fun shouldRejectConflictingMdnsOverwrite(
+            existing: Device,
+            incomingServiceName: String,
+            incomingIpAddress: String,
+            isFresh: Boolean
+        ): Boolean {
+            if (existing.isManual) return true
+            if (!isFresh) return false
+            val curSvc = existing.mdnsServiceName
+            if (curSvc != null && curSvc != incomingServiceName) return true
+            if (existing.ipAddress.isNotBlank() &&
+                incomingIpAddress.isNotBlank() &&
+                existing.ipAddress != incomingIpAddress
+            ) {
+                return true
+            }
+            return false
+        }
+
+        /**
+         * Only prunes stale (> 180s) entries when under discovery-table pressure or when the entry
+         * already has a connection error, keeping healthy quiet LAN devices visible (R11).
+         */
+        internal fun shouldPruneStaleDiscovered(
+            dev: Device,
+            lastSeenMs: Long?,
+            nowMs: Long,
+            underPressure: Boolean
+        ): Boolean {
+            if (dev.isManual || dev.status == ConnectionStatus.CONNECTED) return false
+            if (lastSeenMs == null) return false
+            if (nowMs - lastSeenMs <= DISCOVERY_STALE_TTL_MS) return false
+            return underPressure || dev.lastError != null
+        }
+
+        /**
+         * Deterministic discovery upsert helper (T1 + T2a):
+         * Reads the previous timestamp BEFORE updating `lastSeenMsMap` so `isFresh` reflects
+         * the existing entry's true age, and only writes `nowMs` when the announcement is accepted.
+         */
+        internal fun applyDiscoveredUpsert(
+            currentDevices: List<Device>,
+            selectedTargetDeviceId: String?,
+            lastSeenMsMap: MutableMap<String, Long>,
+            incoming: Device,
+            incomingServiceName: String,
+            nowMs: Long
+        ): DiscoveredUpsertResult {
+            val previousLastSeenMs = lastSeenMsMap[incoming.id]
+            val underPressure = currentDevices.count { !it.isManual } >= 32
+            val freshExisting = currentDevices.filterNot { dev ->
+                shouldPruneStaleDiscovered(dev, lastSeenMsMap[dev.id], nowMs, underPressure)
+            }
+            val existing = freshExisting.find { it.id == incoming.id }
+            if (existing == null && freshExisting.count { !it.isManual } >= 64) {
+                return DiscoveredUpsertResult(freshExisting, selectedTargetDeviceId, accepted = false)
+            }
+            val isFresh = existing != null &&
+                (previousLastSeenMs == null || (nowMs - previousLastSeenMs) <= DISCOVERY_STALE_TTL_MS)
+            if (existing != null &&
+                shouldRejectConflictingMdnsOverwrite(
+                    existing = existing,
+                    incomingServiceName = incomingServiceName,
+                    incomingIpAddress = incoming.ipAddress,
+                    isFresh = isFresh
+                )
+            ) {
+                return DiscoveredUpsertResult(freshExisting, selectedTargetDeviceId, accepted = false)
+            }
+            val merged = if (existing != null) {
+                val cappedCandidates = if (existing.status == ConnectionStatus.CONNECTED) {
+                    existing.candidateIps.take(4)
+                } else {
+                    incoming.candidateIps.distinct().take(4)
+                }
+                incoming.copy(
+                    ipAddress = if (existing.status == ConnectionStatus.CONNECTED) existing.ipAddress else incoming.ipAddress,
+                    candidateIps = cappedCandidates,
+                    status = existing.status,
+                    isManual = existing.isManual,
+                    certFingerprint = existing.certFingerprint,
+                    mdnsServiceName = incomingServiceName
+                )
+            } else {
+                incoming.copy(
+                    candidateIps = incoming.candidateIps.distinct().take(4),
+                    mdnsServiceName = incomingServiceName
+                )
+            }
+            lastSeenMsMap[merged.id] = nowMs
+            val others = freshExisting.filterNot { it.id == merged.id }
+            val updatedList = listOf(merged) + others
+            return DiscoveredUpsertResult(
+                devices = updatedList,
+                selectedTargetDeviceId = selectedTargetDeviceId ?: merged.id,
+                accepted = true
+            )
+        }
+    }
+
     private fun handleDiscoveryEvent(event: DiscoveryEvent) {
         when (event) {
             is DiscoveryEvent.DeviceUpserted -> {
+                val nowMs = System.currentTimeMillis()
                 _state.update { s ->
-                    val existing = s.nearbyDevices.find { it.id == event.device.id }
-                    val merged = if (existing != null) {
-                        event.device.copy(
-                            status = existing.status,
-                            certFingerprint = existing.certFingerprint,
-                            mdnsServiceName = event.serviceName
-                        )
-                    } else {
-                        event.device.copy(mdnsServiceName = event.serviceName)
-                    }
-                    val others = s.nearbyDevices.filterNot { it.id == merged.id }
-                    val updatedList = listOf(merged) + others
+                    val res = applyDiscoveredUpsert(
+                        currentDevices = s.nearbyDevices,
+                        selectedTargetDeviceId = s.selectedTargetDeviceId,
+                        lastSeenMsMap = discoveredLastSeenMs,
+                        incoming = event.device,
+                        incomingServiceName = event.serviceName,
+                        nowMs = nowMs
+                    )
                     s.copy(
-                        nearbyDevices = updatedList,
-                        selectedTargetDeviceId = s.selectedTargetDeviceId ?: merged.id
+                        nearbyDevices = res.devices,
+                        selectedTargetDeviceId = res.selectedTargetDeviceId
                     )
                 }
             }

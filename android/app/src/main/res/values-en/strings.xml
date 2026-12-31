@@ -268,6 +268,7 @@
     <string name="err_port_range">Enter a port between %1$d and %2$d.</string>
     <string name="err_name_empty">Device name can\'t be empty.</string>
     <string name="err_name_too_long">Device name must be 64 characters or fewer.</string>
+    <string name="err_name_invalid_chars">Device name contains disallowed hidden, BiDi, or control characters.</string>
     <string name="err_init_connection">Connection issue. Try reopening the app.</string>
     <string name="err_permission">Storage permission is required.</string>
     <string name="err_connection_refused">Couldn\'t connect to this device.</string>
@@ -302,8 +303,26 @@
     <string name="dlg_pair_code_desc">Paste a scanned pairing code (ferrash://pair?...) from the other device. Ferrash verifies its security identity live before trusting it.</string>
     <string name="err_fingerprint_mismatch">Security identity mismatch for trusted device %1$s. Connection rejected.</string>
     <string name="err_identity_corrupted">Device security identity could not be read. Existing files were preserved and not silently overwritten.</string>
+    <string name="err_identity_keystore_unavailable">Android Keystore failed to encrypt the device security identity. Ferrash refuses to store an unencrypted private key. Restart your device or reset the identity in Settings.</string>
+    <string name="warn_identity_plaintext_migration">Security warning: legacy identity migration to Android Keystore failed; the legacy identity remains stored without Keystore wrapping.</string>
+    <string name="warn_identity_plaintext_coexist">Security warning: your encrypted identity is active, but the legacy plaintext key file still exists on disk. Delete the legacy plaintext file once verified.</string>
+    <string name="btn_delete_legacy_plaintext">Delete Legacy Plaintext File</string>
+    <string name="legacy_plaintext_deleted_success">Legacy plaintext identity file removed after verifying the encrypted identity.</string>
+    <string name="err_legacy_plaintext_delete_failed">Failed to remove legacy plaintext file; encrypted identity must verify cleanly first.</string>
+    <string name="btn_reset_identity">Reset Security Identity</string>
+    <string name="dlg_reset_identity_title">Reset Security Identity?</string>
+    <string name="dlg_reset_identity_desc">This generates a brand-new security identity. Previously trusted devices will need to be paired again before Auto Accept works.</string>
+    <string name="btn_reset_identity_confirm">Yes, Reset Identity</string>
+    <string name="identity_reset_success">Security identity regenerated. Re-pair your trusted devices.</string>
     <string name="err_pair_code_invalid">Invalid pairing code format.</string>
     <string name="err_pair_code_no_ip">Pairing code does not include a reachable IP address.</string>
+    <string name="btn_scan_qr_camera">Scan QR with Camera</string>
+    <string name="dlg_qr_scanner_title">Scan Pairing QR</string>
+    <string name="dlg_qr_scanner_hint">Point your camera at the pairing QR code shown on the other Ferrash device.</string>
+    <string name="dlg_qr_scanner_not_ferrash">QR code detected, but it is not a Ferrash pairing code.</string>
+    <string name="dlg_qr_scanner_permission_desc">Allow camera access to scan pairing QR codes directly. The camera is only active while this dialog is open and nothing is recorded or uploaded.</string>
+    <string name="btn_grant_camera">Allow Camera</string>
+    <string name="dlg_qr_scanner_error">Could not open the camera on this device. You can still paste the pairing code manually.</string>
     <string name="err_pair_self">Cannot pair this device with itself.</string>
     <string name="btn_diagnostics">Diagnostics</string>
 </resources>

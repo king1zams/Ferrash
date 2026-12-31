@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 use std::fmt;
 
-/// All 17 explicit transfer states defined by `PROTOCOL_V2.md` §7.
+/// All 17 explicit transfer states governing Protocol v2 lifecycle transitions (`PROTOCOL.md` §3–§6).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum V2TransferState {

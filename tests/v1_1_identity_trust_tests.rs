@@ -10,8 +10,7 @@ use file_transfer::network::protocol::{write_frame, ProtocolMessage};
 use file_transfer::network::sender::{run_send_transfer_with_identity, SendTransferRequest};
 use file_transfer::network::tls::{
     build_tls_connector, ferrash_server_name, format_full_fingerprint, format_short_fingerprint,
-    IdentityStorageError, TlsIdentity, IDENTITY_CERT_FILE, IDENTITY_KEY_DPAPI_FILE,
-    IDENTITY_KEY_FILE,
+    IdentityStorageError, TlsIdentity, IDENTITY_KEY_FILE,
 };
 use file_transfer::network::transfer::{IncomingApproval, TransferEvent};
 use file_transfer::storage::file_manager::ConflictResolution;
@@ -68,48 +67,67 @@ async fn wait_listener_started(conn_rx: &mut mpsc::UnboundedReceiver<ConnectionE
 fn identity_persists_across_restarts_and_never_silently_overwrites_corrupted_storage() {
     let dir = make_temp_dir("identity-persist");
 
-    // 1. First launch generates and persists identity once
-    let first = TlsIdentity::load_or_generate("win-persist-1", &dir)
-        .expect("first launch must generate persistent TLS identity");
-    assert_eq!(first.fingerprint_hex.len(), 64);
+    #[cfg(windows)]
+    {
+        use file_transfer::network::tls::{IDENTITY_CERT_FILE, IDENTITY_KEY_DPAPI_FILE};
 
-    // 2. Restart reloads the exact same certificate & fingerprint
-    let second = TlsIdentity::load_or_generate("win-persist-1", &dir)
-        .expect("restart must reload existing TLS identity");
-    assert_eq!(first.fingerprint_hex, second.fingerprint_hex);
-    assert_eq!(first.cert_der, second.cert_der);
-    assert_eq!(first.key_der, second.key_der);
+        // 1. First launch generates and persists identity once
+        let first = TlsIdentity::load_or_generate("win-persist-1", &dir)
+            .expect("first launch must generate persistent TLS identity");
+        assert_eq!(first.fingerprint_hex.len(), 64);
 
-    // 3. Corrupted identity file must return Err(Corrupted) and NEVER overwrite existing bytes
-    let corrupt_bytes = b"CORRUPTED-CERT-DATA-DO-NOT-OVERWRITE".to_vec();
-    std::fs::write(dir.join(IDENTITY_CERT_FILE), &corrupt_bytes).unwrap();
-    let err = TlsIdentity::load_or_generate("win-persist-1", &dir)
-        .err()
-        .expect("corrupted cert must fail instead of silently regenerating");
-    assert!(matches!(err, IdentityStorageError::Corrupted(_)));
-    assert_eq!(
-        std::fs::read(dir.join(IDENTITY_CERT_FILE)).unwrap(),
-        corrupt_bytes,
-        "corrupted cert file must remain untouched on disk"
-    );
+        // 2. Restart reloads the exact same certificate & fingerprint
+        let second = TlsIdentity::load_or_generate("win-persist-1", &dir)
+            .expect("restart must reload existing TLS identity");
+        assert_eq!(first.fingerprint_hex, second.fingerprint_hex);
+        assert_eq!(first.cert_der, second.cert_der);
+        assert_eq!(first.key_der, second.key_der);
 
-    // 4. Partial identity (missing key file) must return Err(PartialIdentity) and not overwrite
-    let key_file = if dir.join(IDENTITY_KEY_DPAPI_FILE).exists() {
-        dir.join(IDENTITY_KEY_DPAPI_FILE)
-    } else {
-        dir.join(IDENTITY_KEY_FILE)
-    };
-    std::fs::remove_file(key_file).unwrap();
-    let partial_err = TlsIdentity::load_or_generate("win-persist-1", &dir)
-        .err()
-        .expect("partial identity must fail");
-    assert!(matches!(partial_err, IdentityStorageError::PartialIdentity(_)));
+        // 3. Corrupted identity file must return Err(Corrupted) and NEVER overwrite existing bytes
+        let corrupt_bytes = b"CORRUPTED-CERT-DATA-DO-NOT-OVERWRITE".to_vec();
+        std::fs::write(dir.join(IDENTITY_CERT_FILE), &corrupt_bytes).unwrap();
+        let err = TlsIdentity::load_or_generate("win-persist-1", &dir)
+            .err()
+            .expect("corrupted cert must fail instead of silently regenerating");
+        assert!(matches!(err, IdentityStorageError::Corrupted(_)));
+        assert_eq!(
+            std::fs::read(dir.join(IDENTITY_CERT_FILE)).unwrap(),
+            corrupt_bytes,
+            "corrupted cert file must remain untouched on disk"
+        );
 
-    // 5. Explicit recovery creates backup and generates clean identity
-    let recovered = TlsIdentity::reset_and_regenerate("win-persist-1", &dir)
-        .expect("explicit reset_and_regenerate should succeed");
-    assert_eq!(recovered.fingerprint_hex.len(), 64);
-    assert!(dir.join("identity_cert.der.bak").exists());
+        // 4. Partial identity (missing key file) must return Err(PartialIdentity) and not overwrite
+        let key_file = if dir.join(IDENTITY_KEY_DPAPI_FILE).exists() {
+            dir.join(IDENTITY_KEY_DPAPI_FILE)
+        } else {
+            dir.join(IDENTITY_KEY_FILE)
+        };
+        std::fs::remove_file(key_file).unwrap();
+        let partial_err = TlsIdentity::load_or_generate("win-persist-1", &dir)
+            .err()
+            .expect("partial identity must fail");
+        assert!(matches!(partial_err, IdentityStorageError::PartialIdentity(_)));
+
+        // 5. Explicit recovery creates backup and generates clean identity
+        let recovered = TlsIdentity::reset_and_regenerate("win-persist-1", &dir)
+            .expect("explicit reset_and_regenerate should succeed");
+        assert_eq!(recovered.fingerprint_hex.len(), 64);
+        assert!(dir.join("identity_cert.der.bak").exists());
+    }
+
+    #[cfg(not(windows))]
+    {
+        // On non-Windows platforms DPAPI is unavailable; persistent identity creation must
+        // fail closed without writing a plaintext key file.
+        let err = TlsIdentity::load_or_generate("unix-persist-1", &dir)
+            .err()
+            .expect("non-Windows load_or_generate must fail closed");
+        assert!(matches!(err, IdentityStorageError::Inaccessible(_)));
+        assert!(
+            !dir.join(IDENTITY_KEY_FILE).exists(),
+            "plaintext private key must never be created on non-Windows"
+        );
+    }
 
     // 6. AppConfig::load_or_create_at persists device_id and rejects corrupted config without overwriting
     let cfg_path = dir.join("config.json");
@@ -128,8 +146,8 @@ fn identity_persists_across_restarts_and_never_silently_overwrites_corrupted_sto
 async fn first_time_pairing_via_qr_payload_and_live_tls_pinning() {
     let dir = make_temp_dir("qr-pair");
     let port = free_local_port();
-    let server_tls = TlsIdentity::load_or_generate("win-server-qr", &dir.join("srv")).unwrap();
-    let client_tls = TlsIdentity::load_or_generate("android-client-qr", &dir.join("cli")).unwrap();
+    let server_tls = TlsIdentity::generate("win-server-qr").unwrap();
+    let client_tls = TlsIdentity::generate("android-client-qr").unwrap();
 
     // Server encodes its pairing QR URI
     let payload = PairingPayload {
@@ -207,14 +225,23 @@ async fn first_time_pairing_via_qr_payload_and_live_tls_pinning() {
 #[tokio::test]
 async fn reconnect_and_new_transfer_after_restart_verifies_pinned_fingerprint() {
     let dir = make_temp_dir("restart-reconnect");
+    #[cfg(windows)]
     let srv_dir = dir.join("srv");
     let cli_dir = dir.join("cli");
     let recv_dir = dir.join("recv");
     std::fs::create_dir_all(&recv_dir).unwrap();
 
     // Session 1: generate identities & persist trusted device in config
-    let srv_tls_s1 = TlsIdentity::load_or_generate("win-receiver-1", &srv_dir).unwrap();
-    let cli_tls_s1 = TlsIdentity::load_or_generate("win-sender-1", &cli_dir).unwrap();
+    #[cfg(windows)]
+    let (srv_tls_s1, cli_tls_s1) = (
+        TlsIdentity::load_or_generate("win-receiver-1", &srv_dir).unwrap(),
+        TlsIdentity::load_or_generate("win-sender-1", &cli_dir).unwrap(),
+    );
+    #[cfg(not(windows))]
+    let (srv_tls_s1, cli_tls_s1) = (
+        TlsIdentity::generate("win-receiver-1").unwrap(),
+        TlsIdentity::generate("win-sender-1").unwrap(),
+    );
 
     let cfg_path = cli_dir.join("config.json");
     let mut sender_cfg = AppConfig::load_or_create_at(&cfg_path).unwrap();
@@ -228,8 +255,13 @@ async fn reconnect_and_new_transfer_after_restart_verifies_pinned_fingerprint() 
     sender_cfg.save_to_path(&cfg_path).unwrap();
 
     // Simulate full application restart on BOTH sides
-    let srv_tls_s2 = TlsIdentity::load_or_generate("win-receiver-1", &srv_dir).unwrap();
-    let cli_tls_s2 = TlsIdentity::load_or_generate("win-sender-1", &cli_dir).unwrap();
+    #[cfg(windows)]
+    let (srv_tls_s2, cli_tls_s2) = (
+        TlsIdentity::load_or_generate("win-receiver-1", &srv_dir).unwrap(),
+        TlsIdentity::load_or_generate("win-sender-1", &cli_dir).unwrap(),
+    );
+    #[cfg(not(windows))]
+    let (srv_tls_s2, cli_tls_s2) = (srv_tls_s1.clone(), cli_tls_s1.clone());
     let reloaded_cfg = AppConfig::load_or_create_at(&cfg_path).unwrap();
 
     let pinned = reloaded_cfg

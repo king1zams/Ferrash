@@ -268,6 +268,7 @@
     <string name="err_port_range">Masukkan port antara %1$d sampai %2$d.</string>
     <string name="err_name_empty">Nama perangkat tidak boleh kosong.</string>
     <string name="err_name_too_long">Nama perangkat maksimal 64 karakter.</string>
+    <string name="err_name_invalid_chars">Nama perangkat mengandung karakter tersembunyi atau kontrol yang tidak diizinkan.</string>
     <string name="err_init_connection">Koneksi bermasalah. Coba buka ulang aplikasi.</string>
     <string name="err_permission">Akses penyimpanan diperlukan.</string>
     <string name="err_connection_refused">Tidak dapat terhubung ke perangkat.</string>
@@ -302,8 +303,26 @@
     <string name="dlg_pair_code_desc">Tempel kode pairing (ferrash://pair?...) dari perangkat lain. Ferrash akan memverifikasi identitas keamanan secara langsung sebelum mempercayainya.</string>
     <string name="err_fingerprint_mismatch">Identitas keamanan %1$s tidak cocok dengan perangkat tepercaya. Koneksi ditolak.</string>
     <string name="err_identity_corrupted">Identitas keamanan perangkat tidak dapat dibaca. File lama dipertahankan dan tidak ditimpa otomatis.</string>
+    <string name="err_identity_keystore_unavailable">Android Keystore gagal mengenkripsi identitas keamanan perangkat. Ferrash menolak menyimpan kunci privat tanpa enkripsi. Coba mulai ulang perangkat atau reset identitas di Pengaturan.</string>
+    <string name="warn_identity_plaintext_migration">Peringatan keamanan: migrasi identitas lama ke Android Keystore gagal; identitas lama masih tersimpan tanpa pembungkus Keystore.</string>
+    <string name="warn_identity_plaintext_coexist">Peringatan keamanan: identitas terenkripsi sudah aktif, tetapi file plaintext lama masih tersimpan di perangkat. Hapus file plaintext lama setelah diverifikasi.</string>
+    <string name="btn_delete_legacy_plaintext">Hapus File Plaintext Lama</string>
+    <string name="legacy_plaintext_deleted_success">File identitas plaintext lama berhasil dihapus setelah identitas terenkripsi terverifikasi.</string>
+    <string name="err_legacy_plaintext_delete_failed">Gagal menghapus file plaintext lama; identitas terenkripsi harus dapat dimuat terlebih dahulu.</string>
+    <string name="btn_reset_identity">Reset Identitas Keamanan</string>
+    <string name="dlg_reset_identity_title">Reset Identitas Keamanan?</string>
+    <string name="dlg_reset_identity_desc">Tindakan ini akan membuat identitas keamanan baru. Perangkat tepercaya sebelumnya perlu dipasangkan ulang sebelum Auto Accept bekerja kembali.</string>
+    <string name="btn_reset_identity_confirm">Ya, Reset Identitas</string>
+    <string name="identity_reset_success">Identitas keamanan berhasil dibuat ulang. Pasangkan ulang perangkat tepercaya Anda.</string>
     <string name="err_pair_code_invalid">Format kode pairing tidak valid.</string>
     <string name="err_pair_code_no_ip">Kode pairing tidak menyertakan alamat IP perangkat.</string>
+    <string name="btn_scan_qr_camera">Scan QR Kamera</string>
+    <string name="dlg_qr_scanner_title">Pindai QR Pairing</string>
+    <string name="dlg_qr_scanner_hint">Arahkan kamera ke kode QR pairing di layar Ferrash perangkat lain.</string>
+    <string name="dlg_qr_scanner_not_ferrash">QR terdeteksi, tetapi bukan kode pairing Ferrash.</string>
+    <string name="dlg_qr_scanner_permission_desc">Izinkan akses kamera untuk memindai kode QR pairing secara langsung. Kamera hanya dipakai saat dialog ini dibuka dan tidak merekam atau mengunggah gambar.</string>
+    <string name="btn_grant_camera">Izinkan Kamera</string>
+    <string name="dlg_qr_scanner_error">Gagal membuka kamera di perangkat ini. Anda tetap bisa menempel kode pairing secara manual.</string>
     <string name="err_pair_self">Tidak dapat memasangkan perangkat dengan dirinya sendiri.</string>
     <string name="btn_diagnostics">Diagnostik</string>
 </resources>

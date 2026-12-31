@@ -2,6 +2,17 @@ package com.ferrash.app.network
 
 import com.ferrash.app.domain.DeviceType
 import com.ferrash.app.domain.ProtocolConstants
+import com.ferrash.app.network.StrictJson.strictArray
+import com.ferrash.app.network.StrictJson.strictBoolean
+import com.ferrash.app.network.StrictJson.strictInt
+import com.ferrash.app.network.StrictJson.strictLong
+import com.ferrash.app.network.StrictJson.strictOptArray
+import com.ferrash.app.network.StrictJson.strictOptBoolean
+import com.ferrash.app.network.StrictJson.strictOptInt
+import com.ferrash.app.network.StrictJson.strictOptLong
+import com.ferrash.app.network.StrictJson.strictOptString
+import com.ferrash.app.network.StrictJson.strictString
+import com.ferrash.app.network.StrictJson.strictStringList
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -16,7 +27,7 @@ import java.util.Locale
  * Ferrash Protocol v2 — Normative 16-byte binary framing, manifest pagination,
  * chunk negotiation, flow control, and resume codec.
  *
- * Byte-for-byte compatible with `src/network/protocol_v2.rs` and `PROTOCOL_V2.md`.
+ * Byte-for-byte compatible with `src/network/protocol_v2.rs` and `PROTOCOL.md`.
  */
 object ProtocolV2Constants {
     const val ALPN_V2 = "ferrash/2"
@@ -345,7 +356,8 @@ sealed class V2FrameBody {
         val transferId: String,
         val fileIndex: Int,
         val prefixMatched: Boolean,
-        val resumeOffset: Long
+        val resumeOffset: Long,
+        val inReplyTo: Long? = null
     ) : V2FrameBody()
 
     data class ResumeComplete(
@@ -410,8 +422,8 @@ object FerrashProtocolV2 {
         if (entry.index < 0) {
             throw FerrashProtocolV2Exception(FerrashErrorCode.MALFORMED_FRAME, "Negative file index")
         }
-        if (entry.sizeBytes < 0L) {
-            throw FerrashProtocolV2Exception(FerrashErrorCode.MALFORMED_FRAME, "Negative file size")
+        if (entry.sizeBytes < 0L || entry.sizeBytes > ProtocolConstants.MAX_FILE_SIZE_BYTES) {
+            throw FerrashProtocolV2Exception(FerrashErrorCode.MALFORMED_FRAME, "File size out of allowed bounds")
         }
         if (!ProtocolConstants.isSafeFileName(entry.name)) {
             throw FerrashProtocolV2Exception(
@@ -765,10 +777,10 @@ object FerrashProtocolV2 {
     }
 
     private fun decodeFileEntry(obj: JSONObject): FileEntryV2 = FileEntryV2(
-        index = obj.getInt("index"),
-        name = obj.getString("name"),
-        sizeBytes = obj.getLong("size_bytes"),
-        relativePath = obj.optNullStr("relative_path")
+        index = obj.strictInt("index"),
+        name = obj.strictString("name"),
+        sizeBytes = obj.strictLong("size_bytes"),
+        relativePath = obj.strictOptString("relative_path")
     )
 
     internal fun encodeBodyJson(body: V2FrameBody): JSONObject = JSONObject().apply {
@@ -893,6 +905,9 @@ object FerrashProtocolV2 {
                 put("file_index", body.fileIndex)
                 put("prefix_matched", body.prefixMatched)
                 put("resume_offset", body.resumeOffset)
+                if (body.inReplyTo != null) {
+                    put("in_reply_to", body.inReplyTo)
+                }
             }
             is V2FrameBody.ResumeComplete -> {
                 put("transfer_id", body.transferId)
@@ -911,145 +926,146 @@ object FerrashProtocolV2 {
 
     internal fun decodeBodyJson(msgType: MsgTypeV2, raw: String): V2FrameBody {
         val obj = try {
-            JSONObject(raw)
+            StrictJson.parseObject(raw)
         } catch (e: JSONException) {
             throw FerrashProtocolV2Exception(FerrashErrorCode.MALFORMED_FRAME, "Invalid JSON: ${e.message}", e)
         }
         return try {
             when (msgType) {
                 MsgTypeV2.SESSION_HELLO -> V2FrameBody.SessionHello(
-                    protocolMinor = obj.getInt("protocol_minor"),
-                    deviceId = obj.getString("device_id"),
-                    deviceName = obj.getString("device_name"),
-                    deviceType = DeviceType.fromProtocolValue(obj.optString("device_type")),
-                    listenPort = obj.getInt("listen_port"),
-                    clientNonce = obj.getString("client_nonce"),
-                    minChunkBytes = obj.getInt("min_chunk_bytes"),
-                    preferredChunkBytes = obj.getInt("preferred_chunk_bytes"),
-                    maxChunkBytes = obj.getInt("max_chunk_bytes"),
-                    capabilities = obj.optStrList("capabilities")
+                    protocolMinor = obj.strictInt("protocol_minor"),
+                    deviceId = obj.strictString("device_id"),
+                    deviceName = obj.strictString("device_name"),
+                    deviceType = DeviceType.fromProtocolValue(obj.strictOptString("device_type")),
+                    listenPort = obj.strictInt("listen_port"),
+                    clientNonce = obj.strictString("client_nonce"),
+                    minChunkBytes = obj.strictInt("min_chunk_bytes"),
+                    preferredChunkBytes = obj.strictInt("preferred_chunk_bytes"),
+                    maxChunkBytes = obj.strictInt("max_chunk_bytes"),
+                    capabilities = obj.strictStringList("capabilities")
                 )
                 MsgTypeV2.SESSION_ACK -> V2FrameBody.SessionAck(
-                    inReplyTo = obj.getLong("in_reply_to"),
-                    protocolMinor = obj.getInt("protocol_minor"),
-                    accepted = obj.getBoolean("accepted"),
-                    deviceId = obj.getString("device_id"),
-                    deviceName = obj.getString("device_name"),
-                    deviceType = DeviceType.fromProtocolValue(obj.optString("device_type")),
-                    serverNonce = obj.getString("server_nonce"),
-                    sessionId = obj.getString("session_id"),
-                    negotiatedChunkBytes = obj.getInt("negotiated_chunk_bytes"),
-                    receiveReady = obj.getBoolean("receive_ready"),
-                    capabilities = obj.optStrList("capabilities"),
-                    errorCode = obj.optNullInt("error_code"),
-                    reason = obj.optNullStr("reason")
+                    inReplyTo = obj.strictLong("in_reply_to"),
+                    protocolMinor = obj.strictInt("protocol_minor"),
+                    accepted = obj.strictBoolean("accepted"),
+                    deviceId = obj.strictString("device_id"),
+                    deviceName = obj.strictString("device_name"),
+                    deviceType = DeviceType.fromProtocolValue(obj.strictOptString("device_type")),
+                    serverNonce = obj.strictString("server_nonce"),
+                    sessionId = obj.strictString("session_id"),
+                    negotiatedChunkBytes = obj.strictInt("negotiated_chunk_bytes"),
+                    receiveReady = obj.strictBoolean("receive_ready"),
+                    capabilities = obj.strictStringList("capabilities"),
+                    errorCode = obj.strictOptInt("error_code"),
+                    reason = obj.strictOptString("reason")
                 )
-                MsgTypeV2.SESSION_CLOSE -> V2FrameBody.SessionClose(obj.optNullStr("reason"))
+                MsgTypeV2.SESSION_CLOSE -> V2FrameBody.SessionClose(obj.strictOptString("reason"))
                 MsgTypeV2.TRANSFER_OFFER -> {
-                    val arr = obj.optJSONArray("files")
+                    val arr = obj.strictOptArray("files")
                     val files = if (arr != null) List(arr.length()) { decodeFileEntry(arr.getJSONObject(it)) } else emptyList()
                     V2FrameBody.TransferOffer(
-                        transferId = obj.getString("transfer_id"),
-                        totalFiles = obj.getInt("total_files"),
-                        totalBytes = obj.getLong("total_bytes"),
-                        hashAlg = obj.getString("hash_alg"),
-                        manifestSha256 = obj.getString("manifest_sha256"),
-                        manifestPages = obj.getInt("manifest_pages"),
+                        transferId = obj.strictString("transfer_id"),
+                        totalFiles = obj.strictInt("total_files"),
+                        totalBytes = obj.strictLong("total_bytes"),
+                        hashAlg = obj.strictString("hash_alg"),
+                        manifestSha256 = obj.strictString("manifest_sha256"),
+                        manifestPages = obj.strictInt("manifest_pages"),
                         files = files
                     )
                 }
                 MsgTypeV2.MANIFEST_PAGE -> {
-                    val arr = obj.getJSONArray("files")
+                    val arr = obj.strictArray("files")
                     val files = List(arr.length()) { decodeFileEntry(arr.getJSONObject(it)) }
                     V2FrameBody.ManifestPage(
-                        transferId = obj.getString("transfer_id"),
-                        pageIndex = obj.getInt("page_index"),
-                        totalPages = obj.getInt("total_pages"),
+                        transferId = obj.strictString("transfer_id"),
+                        pageIndex = obj.strictInt("page_index"),
+                        totalPages = obj.strictInt("total_pages"),
                         files = files
                     )
                 }
                 MsgTypeV2.TRANSFER_DECISION -> V2FrameBody.TransferDecision(
-                    transferId = obj.getString("transfer_id"),
-                    accepted = obj.getBoolean("accepted"),
-                    initialWindowBytes = obj.getInt("initial_window_bytes"),
-                    maxInFlightFiles = obj.optInt("max_in_flight_files", 1),
-                    resumeToken = obj.optNullStr("resume_token"),
-                    resumeExpiresUnix = obj.optNullLong("resume_expires_unix"),
-                    errorCode = obj.optNullInt("error_code"),
-                    reason = obj.optNullStr("reason")
+                    transferId = obj.strictString("transfer_id"),
+                    accepted = obj.strictBoolean("accepted"),
+                    initialWindowBytes = obj.strictInt("initial_window_bytes"),
+                    maxInFlightFiles = obj.strictOptInt("max_in_flight_files", 1),
+                    resumeToken = obj.strictOptString("resume_token"),
+                    resumeExpiresUnix = obj.strictOptLong("resume_expires_unix"),
+                    errorCode = obj.strictOptInt("error_code"),
+                    reason = obj.strictOptString("reason")
                 )
                 MsgTypeV2.TRANSFER_CANCEL -> V2FrameBody.TransferCancel(
-                    transferId = obj.getString("transfer_id"),
-                    errorCode = obj.getInt("error_code"),
-                    keepPartialForResume = obj.optBoolean("keep_partial_for_resume", false),
-                    reason = obj.getString("reason")
+                    transferId = obj.strictString("transfer_id"),
+                    errorCode = obj.strictInt("error_code"),
+                    keepPartialForResume = obj.strictOptBoolean("keep_partial_for_resume", false),
+                    reason = obj.strictString("reason")
                 )
                 MsgTypeV2.TRANSFER_COMPLETE -> V2FrameBody.TransferComplete(
-                    transferId = obj.getString("transfer_id"),
-                    filesSent = obj.getInt("files_sent"),
-                    transferSha256 = obj.getString("transfer_sha256")
+                    transferId = obj.strictString("transfer_id"),
+                    filesSent = obj.strictInt("files_sent"),
+                    transferSha256 = obj.strictString("transfer_sha256")
                 )
                 MsgTypeV2.TRANSFER_COMPLETE_ACK -> V2FrameBody.TransferCompleteAck(
-                    transferId = obj.getString("transfer_id"),
-                    verifiedFiles = obj.getInt("verified_files"),
-                    ok = obj.getBoolean("ok"),
-                    errorCode = obj.optNullInt("error_code")
+                    transferId = obj.strictString("transfer_id"),
+                    verifiedFiles = obj.strictInt("verified_files"),
+                    ok = obj.strictBoolean("ok"),
+                    errorCode = obj.strictOptInt("error_code")
                 )
                 MsgTypeV2.FILE_START -> V2FrameBody.FileStart(
-                    transferId = obj.getString("transfer_id"),
-                    fileIndex = obj.getInt("file_index"),
-                    startOffset = obj.getLong("start_offset"),
-                    sizeBytes = obj.getLong("size_bytes")
+                    transferId = obj.strictString("transfer_id"),
+                    fileIndex = obj.strictInt("file_index"),
+                    startOffset = obj.strictLong("start_offset"),
+                    sizeBytes = obj.strictLong("size_bytes")
                 )
                 MsgTypeV2.FILE_DONE -> V2FrameBody.FileDone(
-                    transferId = obj.getString("transfer_id"),
-                    fileIndex = obj.getInt("file_index"),
-                    bytesSent = obj.getLong("bytes_sent"),
-                    sha256 = obj.getString("sha256")
+                    transferId = obj.strictString("transfer_id"),
+                    fileIndex = obj.strictInt("file_index"),
+                    bytesSent = obj.strictLong("bytes_sent"),
+                    sha256 = obj.strictString("sha256")
                 )
                 MsgTypeV2.FILE_VERIFIED -> V2FrameBody.FileVerified(
-                    transferId = obj.getString("transfer_id"),
-                    fileIndex = obj.getInt("file_index"),
-                    ok = obj.getBoolean("ok"),
-                    errorCode = obj.optNullInt("error_code"),
-                    message = obj.optNullStr("message")
+                    transferId = obj.strictString("transfer_id"),
+                    fileIndex = obj.strictInt("file_index"),
+                    ok = obj.strictBoolean("ok"),
+                    errorCode = obj.strictOptInt("error_code"),
+                    message = obj.strictOptString("message")
                 )
                 MsgTypeV2.RESUME_REQUEST -> V2FrameBody.ResumeRequest(
-                    transferId = obj.getString("transfer_id"),
-                    resumeToken = obj.getString("resume_token"),
-                    manifestSha256 = obj.getString("manifest_sha256"),
-                    fileIndex = obj.getInt("file_index"),
-                    expectedSizeBytes = obj.getLong("expected_size_bytes")
+                    transferId = obj.strictString("transfer_id"),
+                    resumeToken = obj.strictString("resume_token"),
+                    manifestSha256 = obj.strictString("manifest_sha256"),
+                    fileIndex = obj.strictInt("file_index"),
+                    expectedSizeBytes = obj.strictLong("expected_size_bytes")
                 )
                 MsgTypeV2.RESUME_ACCEPT -> V2FrameBody.ResumeAccept(
-                    transferId = obj.getString("transfer_id"),
-                    fileIndex = obj.getInt("file_index"),
-                    resumeOffset = obj.getLong("resume_offset"),
-                    prefixSha256 = obj.getString("prefix_sha256"),
-                    initialWindowBytes = obj.getInt("initial_window_bytes")
+                    transferId = obj.strictString("transfer_id"),
+                    fileIndex = obj.strictInt("file_index"),
+                    resumeOffset = obj.strictLong("resume_offset"),
+                    prefixSha256 = obj.strictString("prefix_sha256"),
+                    initialWindowBytes = obj.strictInt("initial_window_bytes")
                 )
                 MsgTypeV2.RESUME_REJECT -> V2FrameBody.ResumeReject(
-                    transferId = obj.getString("transfer_id"),
-                    fileIndex = obj.getInt("file_index"),
-                    errorCode = obj.getInt("error_code"),
-                    reason = obj.getString("reason")
+                    transferId = obj.strictString("transfer_id"),
+                    fileIndex = obj.strictInt("file_index"),
+                    errorCode = obj.strictInt("error_code"),
+                    reason = obj.strictString("reason")
                 )
                 MsgTypeV2.RESUME_STATUS -> V2FrameBody.ResumeStatus(
-                    transferId = obj.getString("transfer_id"),
-                    fileIndex = obj.getInt("file_index"),
-                    prefixMatched = obj.getBoolean("prefix_matched"),
-                    resumeOffset = obj.getLong("resume_offset")
+                    transferId = obj.strictString("transfer_id"),
+                    fileIndex = obj.strictInt("file_index"),
+                    prefixMatched = obj.strictBoolean("prefix_matched"),
+                    resumeOffset = obj.strictLong("resume_offset"),
+                    inReplyTo = obj.strictOptLong("in_reply_to")
                 )
                 MsgTypeV2.RESUME_COMPLETE -> V2FrameBody.ResumeComplete(
-                    transferId = obj.getString("transfer_id"),
-                    verifiedFiles = obj.getInt("verified_files"),
-                    transferSha256 = obj.getString("transfer_sha256"),
-                    ok = obj.getBoolean("ok")
+                    transferId = obj.strictString("transfer_id"),
+                    verifiedFiles = obj.strictInt("verified_files"),
+                    transferSha256 = obj.strictString("transfer_sha256"),
+                    ok = obj.strictBoolean("ok")
                 )
                 MsgTypeV2.ERROR -> V2FrameBody.Error(
-                    errorCode = obj.getInt("error_code"),
-                    symbolicCode = obj.getString("symbolic_code"),
-                    message = obj.getString("message")
+                    errorCode = obj.strictInt("error_code"),
+                    symbolicCode = obj.strictString("symbolic_code"),
+                    message = obj.strictString("message")
                 )
                 else -> throw FerrashProtocolV2Exception(FerrashErrorCode.UNEXPECTED_MESSAGE, "Not a JSON frame: $msgType")
             }

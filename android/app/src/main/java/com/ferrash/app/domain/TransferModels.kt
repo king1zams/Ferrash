@@ -96,7 +96,10 @@ data class IncomingTransferRequest(
     val trustSender: Boolean = false
 ) {
     val totalBytes: Long
-        get() = files.sumOf { it.sizeBytes }
+        get() = files.fold(0L) { acc, item ->
+            val sz = item.sizeBytes.coerceAtLeast(0L)
+            if (Long.MAX_VALUE - acc < sz) Long.MAX_VALUE else acc + sz
+        }
 
     val fileCount: Int
         get() = files.size

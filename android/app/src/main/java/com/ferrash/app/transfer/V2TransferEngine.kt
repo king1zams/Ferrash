@@ -74,6 +74,8 @@ class ConnectionLimits(
     private val pendingApprovalSemaphore = Semaphore(maxPendingApprovals.coerceAtLeast(1))
     private val activeTransferSemaphore = Semaphore(maxActiveTransfers.coerceIn(1, 8))
     private val perIpCounts = ConcurrentHashMap<String, AtomicInteger>()
+    private val diskReserveLock = Any()
+    private var reservedDiskBytes: Long = 0L
 
     fun tryAcquireTcp(peerIp: String): AutoCloseable? {
         if (!tcpSemaphore.tryAcquire()) return null
@@ -104,6 +106,39 @@ class ConnectionLimits(
         if (!activeTransferSemaphore.tryAcquire()) return null
         return AutoCloseable { activeTransferSemaphore.release() }
     }
+
+    /**
+     * Atomically checks and reserves `requiredBytes` against concurrent active transfers
+     * (including both new offers and resumed transfers — R5 / F6).
+     * Throws `FerrashProtocolV2Exception(INSUFFICIENT_STORAGE)` without mutating state if insufficient.
+     */
+    fun tryReserveDiskSpace(
+        storage: TransferDestinationStorage,
+        requiredBytes: Long
+    ): AutoCloseable {
+        if (requiredBytes <= 0L) return AutoCloseable {}
+        synchronized(diskReserveLock) {
+            if (Long.MAX_VALUE - reservedDiskBytes < requiredBytes) {
+                throw FerrashProtocolV2Exception(
+                    FerrashErrorCode.INSUFFICIENT_STORAGE,
+                    "Concurrent reserved disk space overflows 64-bit limit."
+                )
+            }
+            val totalNeeded = reservedDiskBytes + requiredBytes
+            storage.checkSufficientStorage(totalNeeded)
+            reservedDiskBytes = totalNeeded
+        }
+        val released = java.util.concurrent.atomic.AtomicBoolean(false)
+        return AutoCloseable {
+            if (released.compareAndSet(false, true)) {
+                synchronized(diskReserveLock) {
+                    reservedDiskBytes = (reservedDiskBytes - requiredBytes).coerceAtLeast(0L)
+                }
+            }
+        }
+    }
+
+    fun currentReservedDiskBytes(): Long = synchronized(diskReserveLock) { reservedDiskBytes }
 
     companion object {
         const val DEFAULT_MAX_TCP_CONNECTIONS = 16
@@ -188,10 +223,31 @@ object V2TransferEngine {
     private const val WINDOW_REPLENISH_THRESHOLD = 512 * 1024
     private const val STREAM_BUFFER_SIZE = 256 * 1024
     private const val APPROVAL_POLL_SLICE_MS = 200
+    // Absolute phase deadlines & progress watchdogs preventing slow-drip pinning (F9).
+    private const val SESSION_IDLE_DEADLINE_MS = 60_000L
+    private const val MANIFEST_PHASE_DEADLINE_MS = 30_000L
+    private const val TRANSFER_PROGRESS_WINDOW_MS = 15_000L
+    private const val MIN_PROGRESS_BYTES_PER_WINDOW = 16L * 1024L
+    private const val MAX_SESSION_PINGS = 16
+    private const val MAX_CONSECUTIVE_NON_DATA_FRAMES = 16
+    private const val WINDOW_WAIT_DEADLINE_MS = 30_000L
+    private const val MIN_USEFUL_WINDOW_CREDIT = 4 * 1024
+    private const val MAX_CONSECUTIVE_TINY_CREDITS = 8
 
     private fun nextMsgId(counter: AtomicLong): Long {
         val next = counter.getAndIncrement()
         return if (next <= 0L) 1L else next
+    }
+
+    private fun checkMonotonicPeerMsgId(lastPeerMsgId: AtomicLong, incomingMsgId: Long) {
+        val prev = lastPeerMsgId.get()
+        if (incomingMsgId <= prev) {
+            throw FerrashProtocolV2Exception(
+                FerrashErrorCode.MALFORMED_FRAME,
+                "Non-monotonic peer msg_id: expected > $prev, got $incomingMsgId"
+            )
+        }
+        lastPeerMsgId.set(incomingMsgId)
     }
 
     /**
@@ -275,13 +331,20 @@ object V2TransferEngine {
                     preferredChunkBytes = ProtocolV2Constants.PREFERRED_CHUNK_BYTES,
                     maxChunkBytes = ProtocolV2Constants.MAX_CHUNK_BYTES
                 )
+                val helloMsgId = nextMsgId(msgId)
                 FerrashProtocolV2.writeJsonFrame(
-                    output, MsgTypeV2.SESSION_HELLO, 0, 0L, nextMsgId(msgId), hello
+                    output, MsgTypeV2.SESSION_HELLO, 0, 0L, helloMsgId, hello
                 )
                 val scratch = ByteArray(ProtocolV2Constants.DEFAULT_CHUNK_BYTES)
                 val reply = FerrashProtocolV2.readFrameInto(input, scratch, ProtocolV2Constants.DEFAULT_CHUNK_BYTES)
                 return when (val body = reply.body) {
                     is V2FrameBody.SessionAck -> {
+                        if (body.inReplyTo != helloMsgId) {
+                            throw FerrashProtocolV2Exception(
+                                FerrashErrorCode.UNEXPECTED_MESSAGE,
+                                "SESSION_ACK in_reply_to does not match SESSION_HELLO msg_id."
+                            )
+                        }
                         if (!body.accepted) {
                             throw FerrashProtocolV2Exception(
                                 FerrashErrorCode.fromCode(body.errorCode ?: 0) ?: FerrashErrorCode.AUTH_FAILED,
@@ -354,7 +417,7 @@ object V2TransferEngine {
                             protocolVersion = reply.protocolVersion,
                             status = ConnectionStatus.CONNECTED,
                             isManual = isManual,
-                            certFingerprint = tlsConn.peerFingerprintHex ?: reply.certFingerprint
+                            certFingerprint = tlsConn.peerFingerprintHex
                         )
                     }
                     is ProtocolMessage.Error -> throw IllegalStateException(reply.message)
@@ -448,9 +511,15 @@ object V2TransferEngine {
                 ctx.onConnectionEvent(ConnectionEvent.IncomingPeerVerified(verified))
             }
 
-            // Session command dispatch loop
+            val lastPeerMsgId = AtomicLong(firstFrame.header.msgId)
+            val idleDeadlineMs = System.currentTimeMillis() + SESSION_IDLE_DEADLINE_MS
+            var pingCount = 0
+
+            // Session command dispatch loop with absolute deadline not reset by PING (F9) + monotonic msg_id (F15).
             while (true) {
-                socket.soTimeout = STREAM_IO_TIMEOUT_MS
+                val remainingMs = idleDeadlineMs - System.currentTimeMillis()
+                if (remainingMs <= 0L) break
+                socket.soTimeout = remainingMs.coerceAtMost(STREAM_IO_TIMEOUT_MS.toLong()).toInt().coerceAtLeast(1)
                 val nextFrame = try {
                     FerrashProtocolV2.readFrameInto(input, chunkBuf, negotiatedChunk)
                 } catch (_: EOFException) {
@@ -461,9 +530,20 @@ object V2TransferEngine {
                     sendV2Error(output, 0L, nextMsgId(msgId), e.errorCode, e.message ?: "Protocol error")
                     break
                 }
+                try {
+                    checkMonotonicPeerMsgId(lastPeerMsgId, nextFrame.header.msgId)
+                } catch (e: FerrashProtocolV2Exception) {
+                    sendV2Error(output, nextFrame.header.streamId, nextMsgId(msgId), e.errorCode, e.message ?: "Non-monotonic msg_id")
+                    break
+                }
 
                 when (val body = nextFrame.body) {
                     is V2FrameBody.Ping -> {
+                        pingCount++
+                        if (pingCount > MAX_SESSION_PINGS) {
+                            sendV2Error(output, 0L, nextMsgId(msgId), FerrashErrorCode.MALFORMED_FRAME, "Too many PING frames on idle session.")
+                            break
+                        }
                         writePong(output, nextMsgId(msgId), body.data)
                     }
                     is V2FrameBody.SessionClose -> {
@@ -482,6 +562,7 @@ object V2TransferEngine {
                             negotiatedChunk = negotiatedChunk,
                             chunkBuf = chunkBuf,
                             msgId = msgId,
+                            lastPeerMsgId = lastPeerMsgId,
                             ctx = ctx
                         )
                         break
@@ -498,6 +579,7 @@ object V2TransferEngine {
                             negotiatedChunk = negotiatedChunk,
                             chunkBuf = chunkBuf,
                             msgId = msgId,
+                            lastPeerMsgId = lastPeerMsgId,
                             ctx = ctx
                         )
                         break
@@ -533,23 +615,36 @@ object V2TransferEngine {
         negotiatedChunk: Int,
         chunkBuf: ByteArray,
         msgId: AtomicLong,
+        lastPeerMsgId: AtomicLong,
         ctx: V2ServerContext
     ) {
         val sm = TransferStateMachine(V2TransferState.AUTHENTICATING)
         sm.transition(V2TransferState.OFFER_SENT)
 
-        // 1. Assemble inline or paginated manifest BEFORE approval or disk operations (V1-01, V1-03).
+        // 1. Assemble inline or paginated manifest under absolute manifest deadline (F9) BEFORE approval/disk ops.
+        val manifestDeadlineMs = System.currentTimeMillis() + MANIFEST_PHASE_DEADLINE_MS
         val files: List<FileEntryV2> = if (offer.manifestPages == 0) {
             offer.files
         } else {
             val collected = ArrayList<FileEntryV2>(offer.totalFiles)
             var totalManifestBytes = 0
             for (expectedPage in 0 until offer.manifestPages) {
+                val remainingMs = manifestDeadlineMs - System.currentTimeMillis()
+                if (remainingMs <= 0L) {
+                    sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.TRANSFER_INTERRUPTED, "Timed out receiving MANIFEST_PAGE.")
+                    return
+                }
                 val pageFrame = try {
-                    socket.soTimeout = STREAM_IO_TIMEOUT_MS
+                    socket.soTimeout = remainingMs.coerceAtMost(STREAM_IO_TIMEOUT_MS.toLong()).toInt().coerceAtLeast(1)
                     FerrashProtocolV2.readFrameInto(input, chunkBuf, negotiatedChunk)
                 } catch (e: FerrashProtocolV2Exception) {
                     sendV2Error(output, streamId, nextMsgId(msgId), e.errorCode, e.message ?: "Invalid manifest page")
+                    return
+                }
+                try {
+                    checkMonotonicPeerMsgId(lastPeerMsgId, pageFrame.header.msgId)
+                } catch (e: FerrashProtocolV2Exception) {
+                    sendV2Error(output, streamId, nextMsgId(msgId), e.errorCode, e.message ?: "Non-monotonic msg_id")
                     return
                 }
                 totalManifestBytes += pageFrame.header.payloadLen
@@ -563,6 +658,11 @@ object V2TransferEngine {
                 }
                 if (page.transferId != offer.transferId || page.pageIndex != expectedPage || page.totalPages != offer.manifestPages) {
                     sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.MALFORMED_FRAME, "Manifest page mismatch")
+                    return
+                }
+                // Reject manifest entry amplification immediately before materializing excess entries (F5).
+                if (page.files.size > offer.totalFiles - collected.size) {
+                    sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.MALFORMED_FRAME, "Paginated manifest entries exceed declared total_files")
                     return
                 }
                 collected.addAll(page.files)
@@ -603,6 +703,24 @@ object V2TransferEngine {
         val summaryName = summarizeFileNames(files.map { it.name })
         val totalBytes = offer.totalBytes
         val policy = ctx.policyProvider()
+        val storage = ctx.storageProvider()
+
+        // Pre-approval manifest collision, 255B component, Unicode NFC, file-vs-dir, & real destination PATH_MAX validation (F12 / T3).
+        val manifestCollisionErr = ProtocolConstants.validateManifestPathsAndCollisions(
+            entries = files.map { it.name to it.relativePath },
+            basePathByteLength = storage.destinationBasePathByteLength()
+        )
+        if (manifestCollisionErr != null) {
+            sendV2Reject(
+                output,
+                streamId,
+                nextMsgId(msgId),
+                offer.transferId,
+                FerrashErrorCode.INVALID_PATH_OR_FILENAME,
+                manifestCollisionErr
+            )
+            return
+        }
 
         if (!policy.receiveReady) {
             sendV2Reject(output, streamId, nextMsgId(msgId), offer.transferId, FerrashErrorCode.RECEIVER_UNAVAILABLE, "Receiver is currently paused.")
@@ -630,11 +748,11 @@ object V2TransferEngine {
             return
         }
 
-        val storage = ctx.storageProvider()
+        var diskReservation: AutoCloseable? = null
         try {
-            // 2. Storage capacity pre-check BEFORE approval / writing
-            try {
-                storage.checkSufficientStorage(totalBytes)
+            // 2. Atomic storage capacity reservation BEFORE approval / writing (F6 / R5)
+            diskReservation = try {
+                ctx.limits.tryReserveDiskSpace(storage, totalBytes)
             } catch (e: FerrashProtocolV2Exception) {
                 sendV2Reject(output, streamId, nextMsgId(msgId), offer.transferId, e.errorCode, e.message ?: "Insufficient storage.")
                 emitFailed(ctx.onTransferEvent, offer.transferId, TransferDirection.RECEIVED, peerHello.deviceName, summaryName, totalBytes, e.message ?: "Insufficient storage")
@@ -662,7 +780,7 @@ object V2TransferEngine {
                         senderIp = peerIp,
                         senderFingerprintShort = ProtocolConstants.formatShortFingerprint(authenticatedPeerFp),
                         authenticatedFingerprint = authenticatedPeerFp,
-                        files = files.map { IncomingFileItem(it.name, it.sizeBytes) },
+                        files = files.map { IncomingFileItem(it.relativePath ?: it.name, it.sizeBytes) },
                         conflictingFiles = conflicts,
                         selectedConflictResolution = policy.defaultConflictResolution,
                         trustSender = false
@@ -774,6 +892,7 @@ object V2TransferEngine {
                     tracker = tracker,
                     overallReceived = overallReceived,
                     msgId = msgId,
+                    lastPeerMsgId = lastPeerMsgId,
                     onEvent = ctx.onTransferEvent
                 )
                 when (outcome) {
@@ -876,6 +995,7 @@ object V2TransferEngine {
                 )
             )
         } finally {
+            diskReservation?.close()
             ctx.cancelRegistry.remove(compositeKey)
             activeTransferPermit.close()
         }
@@ -892,6 +1012,7 @@ object V2TransferEngine {
         negotiatedChunk: Int,
         chunkBuf: ByteArray,
         msgId: AtomicLong,
+        lastPeerMsgId: AtomicLong,
         ctx: V2ServerContext
     ) {
         if (authenticatedPeerFp == null) {
@@ -908,13 +1029,22 @@ object V2TransferEngine {
         val trust = TrustedDevice.verifyIdentity(policy.trustedDevices, peerHello.deviceId, authenticatedPeerFp)
         val peerRevoked = trust == TrustCheckResult.FINGERPRINT_MISMATCH
 
+        // Enforce active transfer concurrency permit identically to new transfers (R5 / F6).
+        val activeTransferPermit = ctx.limits.tryAcquireActiveTransfer()
+        if (activeTransferPermit == null) {
+            sendResumeReject(output, streamId, nextMsgId(msgId), req.transferId, req.fileIndex, FerrashErrorCode.RECEIVER_UNAVAILABLE, "Receiver has reached maximum concurrent transfers.")
+            return
+        }
+
         val resumeLock = try {
             ctx.resumeStore.acquireResumeLock(key)
         } catch (e: FerrashProtocolV2Exception) {
+            activeTransferPermit.close()
             sendResumeReject(output, streamId, nextMsgId(msgId), req.transferId, req.fileIndex, e.errorCode, e.message ?: "Resume already in progress.")
             return
         }
 
+        activeTransferPermit.use {
         resumeLock.use {
             val verified = try {
                 ctx.resumeStore.validateAndHashPartial(
@@ -930,7 +1060,20 @@ object V2TransferEngine {
                 return
             }
 
+            // Reserve disk space ONLY for remaining unwritten bytes (do NOT double-count already-written prefix — R5).
+            val storage = ctx.storageProvider()
+            val remainingBytes = (verified.fileEntry.expectedSize - verified.resumeOffset).coerceAtLeast(0L)
+            val diskReservation = try {
+                ctx.limits.tryReserveDiskSpace(storage, remainingBytes)
+            } catch (e: FerrashProtocolV2Exception) {
+                sendResumeReject(output, streamId, nextMsgId(msgId), req.transferId, req.fileIndex, e.errorCode, e.message ?: "Insufficient storage for remaining bytes.")
+                return
+            }
+
+            diskReservation.use {
+
             // Send RESUME_ACCEPT with exact resume_offset and verified prefix_sha256
+            val acceptMsgId = nextMsgId(msgId)
             val accept = V2FrameBody.ResumeAccept(
                 transferId = req.transferId,
                 fileIndex = req.fileIndex,
@@ -939,7 +1082,7 @@ object V2TransferEngine {
                 initialWindowBytes = ProtocolV2Constants.INITIAL_CREDIT_WINDOW
             )
             FerrashProtocolV2.writeJsonFrame(
-                output, MsgTypeV2.RESUME_ACCEPT, 0, streamId, nextMsgId(msgId), accept
+                output, MsgTypeV2.RESUME_ACCEPT, 0, streamId, acceptMsgId, accept
             )
 
             // Await sender RESUME_STATUS confirming local source prefix matches
@@ -949,8 +1092,19 @@ object V2TransferEngine {
             } catch (_: Exception) {
                 return
             }
+            try {
+                checkMonotonicPeerMsgId(lastPeerMsgId, statusFrame.header.msgId)
+            } catch (e: FerrashProtocolV2Exception) {
+                sendV2Error(output, streamId, nextMsgId(msgId), e.errorCode, e.message ?: "Non-monotonic msg_id")
+                return
+            }
             val status = statusFrame.body as? V2FrameBody.ResumeStatus ?: run {
                 sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.UNEXPECTED_MESSAGE, "Expected RESUME_STATUS")
+                return
+            }
+            // Compatible R10 check: if peer supplies `in_reply_to`, reject mismatch against RESUME_ACCEPT msg_id.
+            if (status.inReplyTo != null && status.inReplyTo != acceptMsgId) {
+                sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.UNEXPECTED_MESSAGE, "RESUME_STATUS in_reply_to mismatch")
                 return
             }
 
@@ -1005,6 +1159,7 @@ object V2TransferEngine {
                     tracker = tracker,
                     overallReceived = overallReceived,
                     msgId = msgId,
+                    lastPeerMsgId = lastPeerMsgId,
                     onEvent = ctx.onTransferEvent
                 )
 
@@ -1087,6 +1242,8 @@ object V2TransferEngine {
             } finally {
                 ctx.cancelRegistry.remove(key)
             }
+            }
+        }
         }
     }
 
@@ -1118,6 +1275,7 @@ object V2TransferEngine {
         tracker: SpeedTracker,
         overallReceived: AtomicLong,
         msgId: AtomicLong,
+        lastPeerMsgId: AtomicLong,
         onEvent: (TransferEvent) -> Unit
     ): ReceiveFileOutcome {
         if (cancelHandle.cancelled.get()) {
@@ -1137,6 +1295,12 @@ object V2TransferEngine {
             } else {
                 ReceiveFileOutcome.Interrupted("Koneksi terputus sebelum FILE_START: ${e.message}")
             }
+        }
+        try {
+            checkMonotonicPeerMsgId(lastPeerMsgId, startFrame.header.msgId)
+        } catch (e: FerrashProtocolV2Exception) {
+            sendV2Error(output, streamId, nextMsgId(msgId), e.errorCode, e.message ?: "Non-monotonic msg_id")
+            return ReceiveFileOutcome.FatalFailed(e.message ?: "Non-monotonic msg_id")
         }
 
         val fs = when (val b = startFrame.body) {
@@ -1197,6 +1361,10 @@ object V2TransferEngine {
         var uncreditedBytes = 0
         var expectedSha256 = ""
         val sha = initialHasher
+        // Progress-based watchdog preventing slow-drip pinning and infinite Ping loops (F9).
+        var progressWindowStartMs = System.currentTimeMillis()
+        var bytesInWindow = 0L
+        var consecutiveNonData = 0
 
         try {
             val outStream = directTarget?.openOutputStream()
@@ -1209,6 +1377,21 @@ object V2TransferEngine {
                         directTarget?.abort()
                         partHandle?.forceDelete()
                         return ReceiveFileOutcome.Cancelled("Transfer dibatalkan oleh penerima.", keepPartial = false)
+                    }
+
+                    val nowMs = System.currentTimeMillis()
+                    if (fileReceived < entry.sizeBytes) {
+                        val remWindowMs = (progressWindowStartMs + TRANSFER_PROGRESS_WINDOW_MS) - nowMs
+                        if (remWindowMs <= 0L && bytesInWindow < MIN_PROGRESS_BYTES_PER_WINDOW) {
+                            fileOut.flush()
+                            directTarget?.abort()
+                            partHandle?.abort()
+                            sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.TRANSFER_INTERRUPTED, "Transfer stalled below minimum progress rate.")
+                            return ReceiveFileOutcome.Interrupted("Transfer stalled below minimum progress rate.")
+                        }
+                        socket.soTimeout = remWindowMs.coerceIn(1L, STREAM_IO_TIMEOUT_MS.toLong()).toInt()
+                    } else {
+                        socket.soTimeout = STREAM_IO_TIMEOUT_MS
                     }
 
                     val frame = try {
@@ -1231,8 +1414,19 @@ object V2TransferEngine {
                         }
                     }
 
+                    try {
+                        checkMonotonicPeerMsgId(lastPeerMsgId, frame.header.msgId)
+                    } catch (e: FerrashProtocolV2Exception) {
+                        fileOut.flush()
+                        sendV2Error(output, streamId, nextMsgId(msgId), e.errorCode, e.message ?: "Non-monotonic msg_id")
+                        directTarget?.abort()
+                        partHandle?.forceDelete()
+                        return ReceiveFileOutcome.FatalFailed(e.message ?: "Non-monotonic msg_id")
+                    }
+
                     when (val b = frame.body) {
                         is V2FrameBody.FileChunk -> {
+                            consecutiveNonData = 0
                             if (b.fileIndex != entry.index || b.byteOffset != fileReceived) {
                                 sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.MALFORMED_FRAME, "Chunk file_index/byte_offset mismatch.")
                                 directTarget?.abort()
@@ -1249,6 +1443,11 @@ object V2TransferEngine {
                             fileOut.write(chunkBuf, 0, b.dataLen)
                             fileReceived += b.dataLen
                             uncreditedBytes += b.dataLen
+                            bytesInWindow += b.dataLen
+                            if (bytesInWindow >= MIN_PROGRESS_BYTES_PER_WINDOW) {
+                                progressWindowStartMs = System.currentTimeMillis()
+                                bytesInWindow = 0L
+                            }
                             val overall = overallReceived.addAndGet(b.dataLen.toLong())
 
                             if (uncreditedBytes >= WINDOW_REPLENISH_THRESHOLD) {
@@ -1296,6 +1495,18 @@ object V2TransferEngine {
                             return ReceiveFileOutcome.Cancelled(b.reason, keepPartial = b.keepPartialForResume)
                         }
                         is V2FrameBody.Ping -> {
+                            consecutiveNonData++
+                            if (consecutiveNonData > MAX_CONSECUTIVE_NON_DATA_FRAMES ||
+                                (System.currentTimeMillis() - progressWindowStartMs >= TRANSFER_PROGRESS_WINDOW_MS &&
+                                    bytesInWindow < MIN_PROGRESS_BYTES_PER_WINDOW &&
+                                    fileReceived < entry.sizeBytes)
+                            ) {
+                                fileOut.flush()
+                                directTarget?.abort()
+                                partHandle?.abort()
+                                sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.TRANSFER_INTERRUPTED, "Too many non-data frames without transfer progress.")
+                                return ReceiveFileOutcome.Interrupted("Too many non-data frames without transfer progress.")
+                            }
                             writePong(output, nextMsgId(msgId), b.data)
                         }
                         else -> {
@@ -1507,10 +1718,24 @@ object V2TransferEngine {
                 preferredChunkBytes = preferredChunkBytes.coerceIn(ProtocolV2Constants.MIN_CHUNK_BYTES, ProtocolV2Constants.MAX_CHUNK_BYTES),
                 maxChunkBytes = ProtocolV2Constants.MAX_CHUNK_BYTES
             )
-            FerrashProtocolV2.writeJsonFrame(output, MsgTypeV2.SESSION_HELLO, 0, 0L, nextMsgId(msgId), hello)
+            val helloMsgId = nextMsgId(msgId)
+            val lastServerMsgId = AtomicLong(0L)
+            FerrashProtocolV2.writeJsonFrame(output, MsgTypeV2.SESSION_HELLO, 0, 0L, helloMsgId, hello)
             val ackFrame = FerrashProtocolV2.readFrameInto(input, readBuf, ProtocolV2Constants.DEFAULT_CHUNK_BYTES)
+            try {
+                checkMonotonicPeerMsgId(lastServerMsgId, ackFrame.header.msgId)
+            } catch (e: FerrashProtocolV2Exception) {
+                sm.transition(V2TransferState.FAILED)
+                emitFailed(onEvent, req.transferId, TransferDirection.SENT, req.targetName, summaryName, totalBytes, e.message ?: "Non-monotonic server msg_id")
+                return@withContext V2SendOutcome(sm.state, req.transferId, ProtocolV2Constants.DEFAULT_CHUNK_BYTES, errorCode = e.errorCode, errorMessage = e.message)
+            }
             val negotiatedChunk = when (val b = ackFrame.body) {
                 is V2FrameBody.SessionAck -> {
+                    if (b.inReplyTo != helloMsgId) {
+                        sm.transition(V2TransferState.FAILED)
+                        emitFailed(onEvent, req.transferId, TransferDirection.SENT, req.targetName, summaryName, totalBytes, "SESSION_ACK in_reply_to mismatch.")
+                        return@withContext V2SendOutcome(sm.state, req.transferId, ProtocolV2Constants.DEFAULT_CHUNK_BYTES, errorCode = FerrashErrorCode.UNEXPECTED_MESSAGE, errorMessage = "SESSION_ACK in_reply_to mismatch")
+                    }
                     if (!b.accepted) {
                         val code = FerrashErrorCode.fromCode(b.errorCode ?: 0) ?: FerrashErrorCode.AUTH_FAILED
                         sm.transition(V2TransferState.REJECTED)
@@ -1580,6 +1805,13 @@ object V2TransferEngine {
                 sm.transition(V2TransferState.EXPIRED)
                 emitFailed(onEvent, req.transferId, TransferDirection.SENT, req.targetName, summaryName, totalBytes, "Penerima tidak merespons tepat waktu.")
                 return@withContext V2SendOutcome(sm.state, req.transferId, negotiatedChunk, errorCode = FerrashErrorCode.APPROVAL_TIMEOUT, errorMessage = "Approval timed out")
+            }
+            try {
+                checkMonotonicPeerMsgId(lastServerMsgId, decisionFrame.header.msgId)
+            } catch (e: FerrashProtocolV2Exception) {
+                sm.transition(V2TransferState.FAILED)
+                emitFailed(onEvent, req.transferId, TransferDirection.SENT, req.targetName, summaryName, totalBytes, e.message ?: "Non-monotonic server msg_id")
+                return@withContext V2SendOutcome(sm.state, req.transferId, negotiatedChunk, errorCode = e.errorCode, errorMessage = e.message)
             }
 
             val decision = when (val b = decisionFrame.body) {
@@ -1673,6 +1905,7 @@ object V2TransferEngine {
                     tracker = tracker,
                     overallSent = overallSent,
                     msgId = msgId,
+                    lastServerMsgId = lastServerMsgId,
                     onEvent = onEvent
                 )
                 when (sendRes) {
@@ -1757,7 +1990,9 @@ object V2TransferEngine {
                 )
             )
             val ackComplete = runCatching { FerrashProtocolV2.readFrameInto(input, readBuf, negotiatedChunk) }.getOrNull()
-            val ackOk = (ackComplete?.body as? V2FrameBody.TransferCompleteAck)?.ok == true
+            val ackMonotonic = ackComplete != null &&
+                runCatching { checkMonotonicPeerMsgId(lastServerMsgId, ackComplete.header.msgId) }.isSuccess
+            val ackOk = ackMonotonic && (ackComplete?.body as? V2FrameBody.TransferCompleteAck)?.ok == true
             if (ackOk) {
                 sm.transition(V2TransferState.VERIFYING)
                 sm.transition(V2TransferState.COMMITTING)
@@ -1926,8 +2161,10 @@ object V2TransferEngine {
             val output = BufferedOutputStream(socket.outputStream, STREAM_BUFFER_SIZE)
 
             socket.soTimeout = FerrashConnection.HANDSHAKE_TIMEOUT_MS
+            val resumeHelloMsgId = nextMsgId(msgId)
+            val lastServerMsgId = AtomicLong(0L)
             FerrashProtocolV2.writeJsonFrame(
-                output, MsgTypeV2.SESSION_HELLO, 0, 0L, nextMsgId(msgId),
+                output, MsgTypeV2.SESSION_HELLO, 0, 0L, resumeHelloMsgId,
                 V2FrameBody.SessionHello(
                     protocolMinor = ProtocolV2Constants.PROTOCOL_V2_MINOR,
                     deviceId = local.deviceId,
@@ -1940,8 +2177,17 @@ object V2TransferEngine {
                     maxChunkBytes = ProtocolV2Constants.MAX_CHUNK_BYTES
                 )
             )
-            val ack = FerrashProtocolV2.readFrameInto(input, readBuf, ProtocolV2Constants.DEFAULT_CHUNK_BYTES).body as? V2FrameBody.SessionAck
+            val ackFrame = FerrashProtocolV2.readFrameInto(input, readBuf, ProtocolV2Constants.DEFAULT_CHUNK_BYTES)
+            try {
+                checkMonotonicPeerMsgId(lastServerMsgId, ackFrame.header.msgId)
+            } catch (e: FerrashProtocolV2Exception) {
+                return@withContext V2SendOutcome(V2TransferState.FAILED, handle.transferId, ProtocolV2Constants.DEFAULT_CHUNK_BYTES, errorCode = e.errorCode, errorMessage = e.message)
+            }
+            val ack = ackFrame.body as? V2FrameBody.SessionAck
                 ?: return@withContext V2SendOutcome(V2TransferState.FAILED, handle.transferId, ProtocolV2Constants.DEFAULT_CHUNK_BYTES, errorCode = FerrashErrorCode.UNEXPECTED_MESSAGE, errorMessage = "Expected SESSION_ACK")
+            if (ack.inReplyTo != resumeHelloMsgId) {
+                return@withContext V2SendOutcome(V2TransferState.FAILED, handle.transferId, ProtocolV2Constants.DEFAULT_CHUNK_BYTES, errorCode = FerrashErrorCode.UNEXPECTED_MESSAGE, errorMessage = "SESSION_ACK in_reply_to mismatch")
+            }
             if (!ack.accepted) {
                 val code = FerrashErrorCode.fromCode(ack.errorCode ?: 0) ?: FerrashErrorCode.AUTH_FAILED
                 return@withContext V2SendOutcome(V2TransferState.REJECTED, handle.transferId, ProtocolV2Constants.DEFAULT_CHUNK_BYTES, errorCode = code, errorMessage = ack.reason)
@@ -1963,7 +2209,13 @@ object V2TransferEngine {
             )
 
             // 2. Read RESUME_ACCEPT or RESUME_REJECT
-            val accept = when (val b = FerrashProtocolV2.readFrameInto(input, readBuf, negotiatedChunk).body) {
+            val acceptFrame = FerrashProtocolV2.readFrameInto(input, readBuf, negotiatedChunk)
+            try {
+                checkMonotonicPeerMsgId(lastServerMsgId, acceptFrame.header.msgId)
+            } catch (e: FerrashProtocolV2Exception) {
+                return@withContext V2SendOutcome(V2TransferState.FAILED, handle.transferId, negotiatedChunk, errorCode = e.errorCode, errorMessage = e.message)
+            }
+            val accept = when (val b = acceptFrame.body) {
                 is V2FrameBody.ResumeAccept -> b
                 is V2FrameBody.ResumeReject -> {
                     val code = FerrashErrorCode.fromCode(b.errorCode) ?: FerrashErrorCode.RESUME_TOKEN_INVALID
@@ -1990,7 +2242,7 @@ object V2TransferEngine {
                 } catch (e: FerrashProtocolV2Exception) {
                     FerrashProtocolV2.writeJsonFrame(
                         output, MsgTypeV2.RESUME_STATUS, 0, streamId, nextMsgId(msgId),
-                        V2FrameBody.ResumeStatus(handle.transferId, entry.index, prefixMatched = false, resumeOffset = accept.resumeOffset)
+                        V2FrameBody.ResumeStatus(handle.transferId, entry.index, prefixMatched = false, resumeOffset = accept.resumeOffset, inReplyTo = acceptFrame.header.msgId)
                     )
                     return@withContext V2SendOutcome(V2TransferState.FAILED, handle.transferId, negotiatedChunk, errorCode = e.errorCode, errorMessage = e.message)
                 }
@@ -1998,7 +2250,7 @@ object V2TransferEngine {
                 val prefixOk = localPrefixHex.equals(accept.prefixSha256, ignoreCase = true)
                 FerrashProtocolV2.writeJsonFrame(
                     output, MsgTypeV2.RESUME_STATUS, 0, streamId, nextMsgId(msgId),
-                    V2FrameBody.ResumeStatus(handle.transferId, entry.index, prefixMatched = prefixOk, resumeOffset = accept.resumeOffset)
+                    V2FrameBody.ResumeStatus(handle.transferId, entry.index, prefixMatched = prefixOk, resumeOffset = accept.resumeOffset, inReplyTo = acceptFrame.header.msgId)
                 )
                 if (!prefixOk) {
                     runCatching { FerrashProtocolV2.readFrameInto(input, readBuf, negotiatedChunk) }
@@ -2037,12 +2289,15 @@ object V2TransferEngine {
                     tracker = tracker,
                     overallSent = overallSent,
                     msgId = msgId,
+                    lastServerMsgId = lastServerMsgId,
                     onEvent = onEvent
                 )
                 when (sendRes) {
                     is SendFileOutcome.Verified -> {
                         val comp = runCatching { FerrashProtocolV2.readFrameInto(input, readBuf, negotiatedChunk) }.getOrNull()
-                        val rc = comp?.body as? V2FrameBody.ResumeComplete
+                        val compMonotonic = comp != null &&
+                            runCatching { checkMonotonicPeerMsgId(lastServerMsgId, comp.header.msgId) }.isSuccess
+                        val rc = if (compMonotonic) comp?.body as? V2FrameBody.ResumeComplete else null
                         if (rc?.ok == true) {
                             outboundStore?.updateState(
                                 transferId = handle.transferId,
@@ -2187,6 +2442,7 @@ object V2TransferEngine {
         tracker: SpeedTracker,
         overallSent: AtomicLong,
         msgId: AtomicLong,
+        lastServerMsgId: AtomicLong,
         onEvent: (TransferEvent) -> Unit
     ): SendFileOutcome {
         if (cancelHandle.cancelled.get()) {
@@ -2245,25 +2501,66 @@ object V2TransferEngine {
                     return SendFileOutcome.Failed(FerrashErrorCode.STORAGE_IO_ERROR, "Source file shrank during transfer.")
                 }
 
-                // Wait for WINDOW_UPDATE credit if window is exhausted (credit-based backpressure)
-                while (creditRemaining.get() < read) {
-                    if (cancelHandle.pauseRequested.get()) {
-                        sendV2Cancel(output, streamId, nextMsgId(msgId), transferId, keepPartial = true, reason = "Paused by sender.")
-                        runCatching { output.flush() }
-                        return SendFileOutcome.Paused("Transfer paused by sender.")
-                    }
-                    output.flush()
-                    val ctrl = FerrashProtocolV2.readFrameInto(input, readBuf, negotiatedChunk)
-                    when (val b = ctrl.body) {
-                        is V2FrameBody.WindowUpdate -> creditRemaining.addAndGet(b.creditBytes)
-                        is V2FrameBody.TransferCancel -> return SendFileOutcome.Cancelled(b.reason)
-                        is V2FrameBody.Error -> {
-                            val code = FerrashErrorCode.fromCode(b.errorCode) ?: FerrashErrorCode.TRANSFER_INTERRUPTED
-                            return SendFileOutcome.Failed(code, b.message)
+                // Wait for WINDOW_UPDATE credit with absolute deadline & tiny-credit/ping guard (F9).
+                if (creditRemaining.get() < read) {
+                    val creditDeadlineMs = System.currentTimeMillis() + WINDOW_WAIT_DEADLINE_MS
+                    var tinyCredits = 0
+                    var nonCreditFrames = 0
+                    while (creditRemaining.get() < read) {
+                        if (cancelHandle.pauseRequested.get()) {
+                            sendV2Cancel(output, streamId, nextMsgId(msgId), transferId, keepPartial = true, reason = "Paused by sender.")
+                            runCatching { output.flush() }
+                            return SendFileOutcome.Paused("Transfer paused by sender.")
                         }
-                        is V2FrameBody.Ping -> writePong(output, nextMsgId(msgId), b.data)
-                        else -> return SendFileOutcome.Failed(FerrashErrorCode.UNEXPECTED_MESSAGE, "Unexpected control frame while awaiting WINDOW_UPDATE.")
+                        val remCreditMs = creditDeadlineMs - System.currentTimeMillis()
+                        if (remCreditMs <= 0L) {
+                            return SendFileOutcome.Interrupted(
+                                FerrashErrorCode.TRANSFER_INTERRUPTED,
+                                "Timed out waiting for WINDOW_UPDATE credit."
+                            )
+                        }
+                        socket.soTimeout = remCreditMs.coerceAtMost(STREAM_IO_TIMEOUT_MS.toLong()).toInt().coerceAtLeast(1)
+                        output.flush()
+                        val ctrl = FerrashProtocolV2.readFrameInto(input, readBuf, negotiatedChunk)
+                        try {
+                            checkMonotonicPeerMsgId(lastServerMsgId, ctrl.header.msgId)
+                        } catch (e: FerrashProtocolV2Exception) {
+                            sendV2Error(output, streamId, nextMsgId(msgId), e.errorCode, e.message ?: "Non-monotonic server msg_id")
+                            return SendFileOutcome.Failed(e.errorCode, e.message ?: "Non-monotonic server msg_id")
+                        }
+                        when (val b = ctrl.body) {
+                            is V2FrameBody.WindowUpdate -> {
+                                if (b.creditBytes <= 0) {
+                                    sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.MALFORMED_FRAME, "Zero WINDOW_UPDATE credit.")
+                                    return SendFileOutcome.Failed(FerrashErrorCode.MALFORMED_FRAME, "Zero WINDOW_UPDATE credit.")
+                                }
+                                if (b.creditBytes < MIN_USEFUL_WINDOW_CREDIT) {
+                                    tinyCredits++
+                                    if (tinyCredits >= MAX_CONSECUTIVE_TINY_CREDITS) {
+                                        sendV2Error(output, streamId, nextMsgId(msgId), FerrashErrorCode.TRANSFER_INTERRUPTED, "Excessive tiny WINDOW_UPDATE credits.")
+                                        return SendFileOutcome.Interrupted(FerrashErrorCode.TRANSFER_INTERRUPTED, "Peer sent excessive tiny WINDOW_UPDATE credits.")
+                                    }
+                                } else {
+                                    tinyCredits = 0
+                                }
+                                creditRemaining.addAndGet(b.creditBytes)
+                            }
+                            is V2FrameBody.TransferCancel -> return SendFileOutcome.Cancelled(b.reason)
+                            is V2FrameBody.Error -> {
+                                val code = FerrashErrorCode.fromCode(b.errorCode) ?: FerrashErrorCode.TRANSFER_INTERRUPTED
+                                return SendFileOutcome.Failed(code, b.message)
+                            }
+                            is V2FrameBody.Ping -> {
+                                nonCreditFrames++
+                                if (nonCreditFrames > MAX_CONSECUTIVE_NON_DATA_FRAMES) {
+                                    return SendFileOutcome.Interrupted(FerrashErrorCode.TRANSFER_INTERRUPTED, "Too many PING frames while awaiting WINDOW_UPDATE.")
+                                }
+                                writePong(output, nextMsgId(msgId), b.data)
+                            }
+                            else -> return SendFileOutcome.Failed(FerrashErrorCode.UNEXPECTED_MESSAGE, "Unexpected control frame while awaiting WINDOW_UPDATE.")
+                        }
                     }
+                    socket.soTimeout = STREAM_IO_TIMEOUT_MS
                 }
 
                 sha.update(coalescedBuf, payloadOffset, read)
@@ -2332,6 +2629,12 @@ object V2TransferEngine {
             // Read FILE_VERIFIED (tolerating trailing WINDOW_UPDATE or PING frames)
             while (true) {
                 val reply = FerrashProtocolV2.readFrameInto(input, readBuf, negotiatedChunk)
+                try {
+                    checkMonotonicPeerMsgId(lastServerMsgId, reply.header.msgId)
+                } catch (e: FerrashProtocolV2Exception) {
+                    sendV2Error(output, streamId, nextMsgId(msgId), e.errorCode, e.message ?: "Non-monotonic server msg_id")
+                    return SendFileOutcome.Failed(e.errorCode, e.message ?: "Non-monotonic server msg_id")
+                }
                 when (val b = reply.body) {
                     is V2FrameBody.WindowUpdate -> creditRemaining.addAndGet(b.creditBytes)
                     is V2FrameBody.Ping -> writePong(output, nextMsgId(msgId), b.data)

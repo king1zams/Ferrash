@@ -9,6 +9,7 @@ use crate::models::device::{ConnectionStatus, Device};
 use crate::models::transfer::{
     format_bytes, format_eta, ActiveTransfer, SelectedFile, TransferDirection,
 };
+use crate::network::protocol_v2::MAX_FILES_PER_TRANSFER_V2;
 use crate::ui::components::{
     compact_button, danger_button, device_list_item, empty_state, file_list_item, glass_panel,
     hairline_divider, icon_button, icon_widget, list_container, page_header, primary_button,
@@ -60,7 +61,10 @@ pub fn render_send(
     let mut action = None;
     let s = tr(data.lang);
 
-    let total_size: u64 = data.selected_files.iter().map(|f| f.size_bytes).sum();
+    let total_size: u64 = data
+        .selected_files
+        .iter()
+        .fold(0u64, |acc, f| acc.saturating_add(f.size_bytes));
     let target_device = data
         .selected_device_id
         .and_then(|id| data.nearby_devices.iter().find(|d| d.id == id));
@@ -163,20 +167,50 @@ pub fn render_send(
                 s.send_no_files_desc,
             );
         } else {
+            let row_height = 37.0_f32;
+            let mut remove_idx = None;
             egui::ScrollArea::vertical()
                 .id_salt("send_selected_files_scroll")
                 .max_height(210.0)
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for (idx, file) in data.selected_files.iter().enumerate() {
-                        if idx > 0 {
-                            hairline_divider(ui, tokens);
+                .show_rows(
+                    ui,
+                    row_height,
+                    data.selected_files.len(),
+                    |ui, row_range| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        for idx in row_range {
+                            if idx > 0 {
+                                hairline_divider(ui, tokens);
+                            }
+                            if file_list_item(ui, tokens, data.lang, &data.selected_files[idx]) {
+                                remove_idx = Some(idx);
+                            }
                         }
-                        if file_list_item(ui, tokens, data.lang, file) {
-                            action = Some(SendAction::RemoveFile(idx));
-                        }
-                    }
-                });
+                    },
+                );
+            if let Some(idx) = remove_idx {
+                action = Some(SendAction::RemoveFile(idx));
+            }
+            if data.selected_files.len() > MAX_FILES_PER_TRANSFER_V2 {
+                let batches = data.selected_files.len().div_ceil(MAX_FILES_PER_TRANSFER_V2);
+                let note = match data.lang {
+                    AppLanguage::Indonesian => format!(
+                        "Akan dikirim otomatis dalam {batches} batch ({MAX_FILES_PER_TRANSFER_V2} file/batch)."
+                    ),
+                    AppLanguage::English => format!(
+                        "Will be sent automatically in {batches} batches ({MAX_FILES_PER_TRANSFER_V2} files/batch)."
+                    ),
+                };
+                Frame::new()
+                    .inner_margin(Margin::symmetric(14, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(note)
+                                .size(FONT_SECONDARY)
+                                .color(tokens.accent_text),
+                        );
+                    });
+            }
         }
     });
 

@@ -63,6 +63,7 @@ import com.ferrash.app.ui.components.FerrashFilterChip
 import com.ferrash.app.ui.components.FerrashGroupedList
 import com.ferrash.app.ui.components.FerrashSectionHeader
 import com.ferrash.app.ui.components.FerrashSwitch
+import com.ferrash.app.ui.components.QrScannerDialog
 import com.ferrash.app.ui.theme.FerrashButtonShape
 import com.ferrash.app.ui.theme.FerrashMonoStyle
 import com.ferrash.app.ui.theme.FerrashPanelShape
@@ -86,7 +87,9 @@ fun SettingsScreen(
     onDiscoveryToggle: (Boolean) -> Unit,
     onReceiveReadyToggle: (Boolean) -> Unit,
     onDefaultConflictChange: (ConflictResolution) -> Unit,
-    onSelectCustomFolder: (Uri?) -> Unit
+    onSelectCustomFolder: (Uri?) -> Unit,
+    onResetIdentity: () -> Unit = {},
+    onRemoveLegacyPlaintext: () -> Unit = {}
 ) {
     val colors = FerrashTheme.colors
     val settings = uiState.settings
@@ -96,6 +99,10 @@ fun SettingsScreen(
     var pendingTrustDevice by remember { mutableStateOf<Device?>(null) }
     var showMyQrDialog by remember { mutableStateOf(false) }
     var showPairCodeDialog by remember { mutableStateOf(false) }
+    var showQrScannerDialog by remember { mutableStateOf(false) }
+    var showResetIdentityConfirmDialog by remember { mutableStateOf(false) }
+    var pairCodeDraft by remember { mutableStateOf("") }
+    var pairCodeInitialError by remember { mutableStateOf<String?>(null) }
     val clipboard = LocalClipboardManager.current
 
     val folderPickerLauncher = rememberLauncherForActivityResult(
@@ -256,14 +263,33 @@ fun SettingsScreen(
         )
     }
 
+    if (showQrScannerDialog) {
+        QrScannerDialog(
+            onQrScanned = { scannedUri ->
+                showQrScannerDialog = false
+                val err = onPairWithQrCode(scannedUri)
+                if (err != null) {
+                    pairCodeDraft = scannedUri
+                    pairCodeInitialError = err
+                    showPairCodeDialog = true
+                }
+            },
+            onDismiss = { showQrScannerDialog = false }
+        )
+    }
+
     if (showPairCodeDialog) {
-        var codeInput by remember { mutableStateOf("") }
-        var pairError by remember { mutableStateOf<String?>(null) }
+        var codeInput by remember(pairCodeDraft) { mutableStateOf(pairCodeDraft) }
+        var pairError by remember(pairCodeInitialError) { mutableStateOf(pairCodeInitialError) }
         val preview = remember(codeInput) {
             if (codeInput.isBlank()) null else PairingPayload.parseUri(codeInput)
         }
         AlertDialog(
-            onDismissRequest = { showPairCodeDialog = false },
+            onDismissRequest = {
+                showPairCodeDialog = false
+                pairCodeDraft = ""
+                pairCodeInitialError = null
+            },
             shape = FerrashPanelShape,
             containerColor = colors.surface,
             title = { Text(lStr(R.string.dlg_pair_code_title), color = colors.primaryText) },
@@ -274,6 +300,16 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.secondaryText
                     )
+                    Button(
+                        onClick = {
+                            showPairCodeDialog = false
+                            showQrScannerDialog = true
+                        },
+                        shape = FerrashButtonShape,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(lStr(R.string.btn_scan_qr_camera))
+                    }
                     OutlinedTextField(
                         value = codeInput,
                         onValueChange = {
@@ -334,6 +370,46 @@ fun SettingsScreen(
         )
     }
 
+    if (showResetIdentityConfirmDialog) {
+        AlertDialog(
+            onDismissRequest = { showResetIdentityConfirmDialog = false },
+            shape = FerrashPanelShape,
+            containerColor = colors.surface,
+            title = {
+                Text(
+                    text = lStr(R.string.dlg_reset_identity_title),
+                    color = colors.primaryText
+                )
+            },
+            text = {
+                Text(
+                    text = lStr(R.string.dlg_reset_identity_desc),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = colors.secondaryText
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        showResetIdentityConfirmDialog = false
+                        onResetIdentity()
+                    },
+                    shape = FerrashButtonShape
+                ) {
+                    Text(lStr(R.string.btn_reset_identity_confirm))
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = { showResetIdentityConfirmDialog = false },
+                    shape = FerrashButtonShape
+                ) {
+                    Text(lStr(R.string.btn_cancel))
+                }
+            }
+        )
+    }
+
     if (showPortDialog) {
         SingleValueEditDialog(
             title = lStr(R.string.dialog_port_title),
@@ -372,6 +448,37 @@ fun SettingsScreen(
                             subtitle = uiState.localShortCode,
                             monospace = true
                         )
+                    }
+                    if (uiState.identityStorageWarning != null) {
+                        FerrashDivider()
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text(
+                                text = uiState.identityStorageWarning,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.error
+                            )
+                            if (uiState.hasLegacyPlaintextCoexisting) {
+                                Button(
+                                    onClick = onRemoveLegacyPlaintext,
+                                    shape = FerrashButtonShape
+                                ) {
+                                    Text(lStr(R.string.btn_delete_legacy_plaintext))
+                                }
+                            }
+                            if (uiState.identityNeedsRecovery) {
+                                Button(
+                                    onClick = { showResetIdentityConfirmDialog = true },
+                                    shape = FerrashButtonShape
+                                ) {
+                                    Text(lStr(R.string.btn_reset_identity))
+                                }
+                            }
+                        }
                     }
                     FerrashDivider()
                     Column(modifier = Modifier.padding(14.dp)) {
@@ -429,8 +536,17 @@ fun SettingsScreen(
                             }
                             FerrashFilterChip(
                                 selected = false,
+                                label = lStr(R.string.btn_scan_qr_camera),
+                                onClick = { showQrScannerDialog = true }
+                            )
+                            FerrashFilterChip(
+                                selected = false,
                                 label = lStr(R.string.btn_pair_via_qr),
-                                onClick = { showPairCodeDialog = true }
+                                onClick = {
+                                    pairCodeDraft = ""
+                                    pairCodeInitialError = null
+                                    showPairCodeDialog = true
+                                }
                             )
                         }
                         Spacer(modifier = Modifier.height(8.dp))

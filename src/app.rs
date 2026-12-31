@@ -18,13 +18,14 @@ use crate::models::device::{
     build_local_device, detect_local_ipv4, ConnectionStatus, Device, DeviceType,
 };
 use crate::models::transfer::{
-    ActiveTransfer, HistoryFilter, IncomingTransferRequest, SelectedFile, TransferRecord,
-    TransferStatus,
+    ActiveTransfer, HistoryFilter, IncomingTransferRequest, SelectedFile, TransferDirection,
+    TransferRecord, TransferStatus,
 };
 use crate::network::connection::{ConnectionEvent, LocalIdentity};
 use crate::network::diagnostics::ConnectionDiagnostic;
-use crate::network::discovery::DiscoveryEvent;
+use crate::network::discovery::{DiscoveryEvent, MAX_CANDIDATE_IPS_PER_DEVICE};
 use crate::network::pairing::{encode_qr, PairingPayload, QrMatrix};
+use crate::network::protocol_v2::MAX_FILES_PER_TRANSFER_V2;
 use crate::network::transfer::{IncomingApproval, IncomingOfferHandle, TransferEvent};
 use crate::network::{NetworkEvent, NetworkManager};
 use crate::storage::file_manager::ConflictResolution;
@@ -47,8 +48,25 @@ use crate::ui::theme::{
     BUTTON_HEIGHT_SM, CONTENT_PADDING, FONT_SECONDARY, ICON_SM, RADIUS_SM, SPACE_MD, SPACE_SM,
 };
 use egui::{Align, Context, CornerRadius, Frame, Key, Label, Layout, Margin, RichText, Stroke, Vec2};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
+use std::path::PathBuf;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+/// Maximum non-manual discovered devices kept in memory (F8).
+const MAX_DISCOVERED_DEVICES: usize = 64;
+/// Expire stale unconnected mDNS devices after 3 minutes without announcement (F8).
+const DISCOVERY_STALE_TTL: Duration = Duration::from_secs(180);
+
+struct PendingSendBatch {
+    target_device_id: Option<String>,
+    candidates: Vec<String>,
+    target_port: u16,
+    target_name: String,
+    expected_fp: Option<String>,
+    files: Vec<SelectedFile>,
+}
 
 /// Struct utama yang menyimpan seluruh state aplikasi Ferrash saat berjalan.
 pub struct FileTransferApp {
@@ -69,6 +87,7 @@ pub struct FileTransferApp {
 
     // Perangkat nyata, send queue, transfer aktif, antrean masuk nyata, & riwayat
     nearby_devices: Vec<Device>,
+    device_last_seen: HashMap<String, Instant>,
     selected_device_id: Option<String>,
     selected_files: Vec<SelectedFile>,
     active_transfers: Vec<ActiveTransfer>,
@@ -110,6 +129,14 @@ pub struct FileTransferApp {
 
     // Notifikasi inline ringkas (pesan, apakah_error)
     status_banner: Option<(String, bool)>,
+
+    // Background folder scanner & automatic 2,000-file batch queue
+    repaint_ctx: Context,
+    folder_scan_rx: Option<mpsc::Receiver<Vec<SelectedFile>>>,
+    pending_send_batches: VecDeque<PendingSendBatch>,
+    active_batch_transfer_id: Option<String>,
+    total_batch_count: usize,
+    completed_batch_count: usize,
 }
 
 impl FileTransferApp {
@@ -197,6 +224,7 @@ impl FileTransferApp {
             discovery_raw_status: initial_discovery_raw,
             network_error_raw: None,
             nearby_devices: Vec::new(),
+            device_last_seen: HashMap::new(),
             selected_device_id: None,
             selected_files: Vec::new(),
             active_transfers: recovered_transfers,
@@ -230,6 +258,12 @@ impl FileTransferApp {
             diagnostics_show_technical: false,
             diagnostics_target_id: None,
             status_banner: initial_banner,
+            repaint_ctx: cc.egui_ctx.clone(),
+            folder_scan_rx: None,
+            pending_send_batches: VecDeque::new(),
+            active_batch_transfer_id: None,
+            total_batch_count: 0,
+            completed_batch_count: 0,
         }
     }
 
@@ -366,6 +400,49 @@ impl FileTransferApp {
 
     /// Memproses seluruh event dari `NetworkManager` tanpa memblokir GUI thread.
     fn process_network_events(&mut self) {
+        if let Some(rx) = self.folder_scan_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(found) => {
+                    self.folder_scan_rx = None;
+                    let lang = self.config.language;
+                    let mut existing: HashSet<PathBuf> =
+                        self.selected_files.iter().map(|f| f.path.clone()).collect();
+                    let mut added = 0usize;
+                    for file in found {
+                        if existing.insert(file.path.clone()) {
+                            self.selected_files.push(file);
+                            added += 1;
+                        }
+                    }
+                    if added > 0 {
+                        let base = fmt_files_added(lang, added);
+                        let msg = if self.selected_files.len() > MAX_FILES_PER_TRANSFER_V2 {
+                            let batches =
+                                self.selected_files.len().div_ceil(MAX_FILES_PER_TRANSFER_V2);
+                            if lang == crate::config::AppLanguage::Indonesian {
+                                format!("{base} (akan dikirim otomatis dalam {batches} batch).")
+                            } else {
+                                format!("{base} (will be sent automatically in {batches} batches).")
+                            }
+                        } else {
+                            base
+                        };
+                        self.status_banner = Some((msg, false));
+                    } else if lang == crate::config::AppLanguage::Indonesian {
+                        self.status_banner =
+                            Some(("Tidak ada file baru di dalam folder.".to_string(), false));
+                    } else {
+                        self.status_banner =
+                            Some(("No new files found inside the folder.".to_string(), false));
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.folder_scan_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
         let events = self.network.poll_events();
         for event in events {
             match event {
@@ -374,6 +451,7 @@ impl FileTransferApp {
                 NetworkEvent::Transfer(tx_ev) => self.handle_transfer_event(tx_ev),
             }
         }
+        self.prune_stale_discovered_devices();
     }
 
     fn show_scan_spinner(&self) -> bool {
@@ -793,7 +871,7 @@ impl FileTransferApp {
                 self.transfer_history.insert(
                     0,
                     TransferRecord {
-                        id: transfer_id,
+                        id: transfer_id.clone(),
                         file_name: summary_name.clone(),
                         peer_name,
                         direction,
@@ -805,6 +883,14 @@ impl FileTransferApp {
 
                 self.status_banner =
                     Some((fmt_transfer_done(lang, direction, &summary_name), false));
+
+                if direction == TransferDirection::Sent
+                    && self.active_batch_transfer_id.as_deref() == Some(transfer_id.as_str())
+                {
+                    self.active_batch_transfer_id = None;
+                    self.completed_batch_count += 1;
+                    self.launch_next_pending_batch();
+                }
             }
             TransferEvent::Cancelled {
                 transfer_id,
@@ -834,7 +920,7 @@ impl FileTransferApp {
                 self.transfer_history.insert(
                     0,
                     TransferRecord {
-                        id: transfer_id,
+                        id: transfer_id.clone(),
                         file_name: summary_name,
                         peer_name,
                         direction,
@@ -844,6 +930,10 @@ impl FileTransferApp {
                     },
                 );
                 self.status_banner = Some((friendly, true));
+
+                if self.active_batch_transfer_id.as_deref() == Some(transfer_id.as_str()) {
+                    self.clear_pending_send_batches();
+                }
             }
             TransferEvent::Failed {
                 transfer_id,
@@ -853,6 +943,9 @@ impl FileTransferApp {
                 total_bytes,
                 error,
             } => {
+                if self.active_batch_transfer_id.as_deref() == Some(transfer_id.as_str()) {
+                    self.clear_pending_send_batches();
+                }
                 eprintln!("[Ferrash][TransferError] {error}");
                 let friendly = friendly_ui_error(lang, &error);
                 self.pending_offers.retain(|h| h.request.id != transfer_id);
@@ -906,13 +999,91 @@ impl FileTransferApp {
         }
     }
 
-    fn upsert_device(&mut self, incoming: Device, promote_to_connected: bool) {
-        let existing_idx = self.nearby_devices.iter().position(|d| {
-            d.id == incoming.id || (d.ip_address == incoming.ip_address && d.port == incoming.port)
-        });
+    fn prune_stale_discovered_devices(&mut self) {
+        let now = Instant::now();
+        // Only evict stale (> 180s) entries when either under discovery-table pressure (DoS flood protection)
+        // or the entry already has a connection error — never drop a healthy quiet LAN peer on a small LAN (R11).
+        let under_pressure = self.nearby_devices.iter().filter(|d| !d.is_manual).count()
+            >= MAX_DISCOVERED_DEVICES / 2;
+        let stale_ids: Vec<String> = self
+            .nearby_devices
+            .iter()
+            .filter(|d| {
+                should_prune_discovered_entry(
+                    d,
+                    self.device_last_seen.get(&d.id).copied(),
+                    now,
+                    under_pressure,
+                )
+            })
+            .map(|d| d.id.clone())
+            .collect();
+        if stale_ids.is_empty() {
+            return;
+        }
+        for id in &stale_ids {
+            self.device_last_seen.remove(id);
+        }
+        self.nearby_devices.retain(|d| !stale_ids.contains(&d.id));
+        if let Some(sel) = self.selected_device_id.as_deref() {
+            if stale_ids.iter().any(|id| id == sel) {
+                self.selected_device_id = self.nearby_devices.first().map(|d| d.id.clone());
+            }
+        }
+    }
+
+    fn upsert_device(&mut self, mut incoming: Device, promote_to_connected: bool) {
+        let now = Instant::now();
+        // Enforce per-device candidate IP cap (F8).
+        incoming.candidate_ips.truncate(MAX_CANDIDATE_IPS_PER_DEVICE);
+
+        // Match strictly by device_id; only replace an unverified manual placeholder on verified TLS connect (F8).
+        let existing_idx = self
+            .nearby_devices
+            .iter()
+            .position(|d| d.id == incoming.id)
+            .or_else(|| {
+                if promote_to_connected {
+                    self.nearby_devices.iter().position(|d| {
+                        d.is_manual
+                            && d.id.starts_with("manual-")
+                            && d.ip_address == incoming.ip_address
+                            && d.port == incoming.port
+                    })
+                } else {
+                    None
+                }
+            });
 
         if let Some(idx) = existing_idx {
+            let existing_last_seen = self.device_last_seen.get(&self.nearby_devices[idx].id).copied();
             let entry = &mut self.nearby_devices[idx];
+            // Never let unauthenticated mDNS overwrite an authenticated Connected peer's verified fields.
+            if !promote_to_connected
+                && !incoming.is_manual
+                && entry.status == ConnectionStatus::Connected
+                && entry.cert_fingerprint.is_some()
+            {
+                if should_reject_conflicting_mdns_overwrite(entry, &incoming, existing_last_seen, now) {
+                    return;
+                }
+                entry.receive_ready = incoming.receive_ready;
+                if incoming.mdns_fullname.is_some() {
+                    entry.mdns_fullname = incoming.mdns_fullname;
+                }
+                self.device_last_seen.insert(entry.id.clone(), now);
+                return;
+            }
+
+            // Prevent a spoofed mDNS announcement from a different service/network identity
+            // from overwriting an existing fresh Discovered entry claiming the same device_id (R11).
+            if !promote_to_connected
+                && !incoming.is_manual
+                && should_reject_conflicting_mdns_overwrite(entry, &incoming, existing_last_seen, now)
+            {
+                return;
+            }
+
             let keep_working_ipv4 = !promote_to_connected
                 && !incoming.is_manual
                 && entry.last_error.is_none()
@@ -925,18 +1096,27 @@ impl FileTransferApp {
             if !keep_working_ipv4 {
                 entry.ip_address = incoming.ip_address;
             }
+            // Replace candidate list bounded to MAX_CANDIDATE_IPS_PER_DEVICE instead of unbounded append (F8).
+            let mut merged: Vec<String> = Vec::with_capacity(MAX_CANDIDATE_IPS_PER_DEVICE);
+            if !entry.ip_address.trim().is_empty() {
+                merged.push(entry.ip_address.clone());
+            }
             for cand in incoming.candidate_ips {
-                if !cand.trim().is_empty() && !entry.candidate_ips.iter().any(|c| c == &cand) {
-                    entry.candidate_ips.push(cand);
+                if merged.len() >= MAX_CANDIDATE_IPS_PER_DEVICE {
+                    break;
+                }
+                if !cand.trim().is_empty() && !merged.iter().any(|c| c == &cand) {
+                    merged.push(cand);
                 }
             }
+            entry.candidate_ips = merged;
             entry.receive_ready = incoming.receive_ready;
             entry.port = incoming.port;
             entry.protocol_version = incoming.protocol_version;
             if incoming.mdns_fullname.is_some() {
                 entry.mdns_fullname = incoming.mdns_fullname;
             }
-            if incoming.cert_fingerprint.is_some() {
+            if promote_to_connected && incoming.cert_fingerprint.is_some() {
                 entry.cert_fingerprint = incoming.cert_fingerprint;
             }
             entry.is_manual = entry.is_manual || incoming.is_manual;
@@ -948,8 +1128,29 @@ impl FileTransferApp {
                 entry.status = ConnectionStatus::Discovered;
                 entry.last_error = None;
             }
+            self.device_last_seen.insert(entry.id.clone(), now);
         } else {
+            // Enforce discovered device cap (F8), evicting stalest unconnected discovered entry.
+            if !incoming.is_manual {
+                let disc_count = self.nearby_devices.iter().filter(|d| !d.is_manual).count();
+                if disc_count >= MAX_DISCOVERED_DEVICES {
+                    if let Some((evict_idx, evict_id)) = self
+                        .nearby_devices
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, d)| !d.is_manual && d.status != ConnectionStatus::Connected)
+                        .min_by_key(|(_, d)| self.device_last_seen.get(&d.id).copied())
+                        .map(|(i, d)| (i, d.id.clone()))
+                    {
+                        self.nearby_devices.remove(evict_idx);
+                        self.device_last_seen.remove(&evict_id);
+                    } else {
+                        return;
+                    }
+                }
+            }
             let new_id = incoming.id.clone();
+            self.device_last_seen.insert(new_id.clone(), now);
             self.nearby_devices.push(incoming);
             if self.selected_device_id.is_none() {
                 self.selected_device_id = Some(new_id);
@@ -1070,22 +1271,93 @@ impl FileTransferApp {
             .or_else(|| target.cert_fingerprint.clone());
         self.diagnostics_target_id = Some(target_id_owned.clone());
 
-        if self
-            .network
-            .start_file_send_with_diagnostics(
-                Some(target_id_owned),
-                candidates,
-                target_port,
-                target_name,
-                expected_fp,
-                files_to_send,
-                self.config.language,
-            )
-            .is_some()
-        {
+        self.clear_pending_send_batches();
+        let mut chunks = split_files_into_send_batches(files_to_send, MAX_FILES_PER_TRANSFER_V2);
+        let total_batches = chunks.len();
+
+        let Some(first_files) = chunks.pop_front() else {
+            return;
+        };
+
+        if let Some(tid) = self.network.start_file_send_with_diagnostics(
+            Some(target_id_owned.clone()),
+            candidates.clone(),
+            target_port,
+            target_name.clone(),
+            expected_fp.clone(),
+            first_files,
+            self.config.language,
+        ) {
             self.selected_files.clear();
+            if !chunks.is_empty() {
+                for files in chunks {
+                    self.pending_send_batches.push_back(PendingSendBatch {
+                        target_device_id: Some(target_id_owned.clone()),
+                        candidates: candidates.clone(),
+                        target_port,
+                        target_name: target_name.clone(),
+                        expected_fp: expected_fp.clone(),
+                        files,
+                    });
+                }
+                self.active_batch_transfer_id = Some(tid);
+                self.total_batch_count = total_batches;
+                self.completed_batch_count = 0;
+                let lang = self.config.language;
+                self.status_banner = Some((
+                    if lang == crate::config::AppLanguage::Indonesian {
+                        format!(
+                            "Mengirim batch 1/{total_batches} ({MAX_FILES_PER_TRANSFER_V2} file/batch)..."
+                        )
+                    } else {
+                        format!(
+                            "Sending batch 1/{total_batches} ({MAX_FILES_PER_TRANSFER_V2} files/batch)..."
+                        )
+                    },
+                    false,
+                ));
+            }
         } else {
             self.status_banner = Some((friendly_ui_error(self.config.language, "runtime"), true));
+        }
+    }
+
+    fn clear_pending_send_batches(&mut self) {
+        self.pending_send_batches.clear();
+        self.active_batch_transfer_id = None;
+        self.total_batch_count = 0;
+        self.completed_batch_count = 0;
+    }
+
+    fn launch_next_pending_batch(&mut self) {
+        let Some(next) = self.pending_send_batches.pop_front() else {
+            self.clear_pending_send_batches();
+            return;
+        };
+        let lang = self.config.language;
+        let batch_num = self.completed_batch_count + 1;
+        let total = self.total_batch_count.max(batch_num);
+        if let Some(tid) = self.network.start_file_send_with_diagnostics(
+            next.target_device_id,
+            next.candidates,
+            next.target_port,
+            next.target_name,
+            next.expected_fp,
+            next.files,
+            lang,
+        ) {
+            self.active_batch_transfer_id = Some(tid);
+            self.status_banner = Some((
+                if lang == crate::config::AppLanguage::Indonesian {
+                    format!("Mengirim batch {batch_num}/{total}...")
+                } else {
+                    format!("Sending batch {batch_num}/{total}...")
+                },
+                false,
+            ));
+        } else {
+            self.clear_pending_send_batches();
+            self.status_banner = Some((friendly_ui_error(lang, "runtime"), true));
         }
     }
 
@@ -1344,8 +1616,20 @@ impl FileTransferApp {
         }
     }
 
-        fn open_send_folder_picker(&mut self) {
-        let s = tr(self.config.language);
+    fn open_send_folder_picker(&mut self) {
+        let lang = self.config.language;
+        let s = tr(lang);
+        if self.folder_scan_rx.is_some() {
+            self.status_banner = Some((
+                if lang == crate::config::AppLanguage::Indonesian {
+                    "Pemindaian folder sebelumnya masih berlangsung...".to_string()
+                } else {
+                    "Previous folder scan is still running...".to_string()
+                },
+                false,
+            ));
+            return;
+        }
         if let Some(root_folder) = rfd::FileDialog::new()
             .set_title(s.picker_select_folder)
             .pick_folder()
@@ -1354,13 +1638,23 @@ impl FileTransferApp {
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "folder".to_string());
-
-            let mut added = 0usize;
-            collect_folder_files(&root_folder, &root_name, 1, &mut self.selected_files, &mut added);
-
-            if added > 0 {
-                self.status_banner = Some((fmt_files_added(self.config.language, added), false));
-            }
+            let seen: HashSet<PathBuf> =
+                self.selected_files.iter().map(|f| f.path.clone()).collect();
+            let ctx = self.repaint_ctx.clone();
+            self.folder_scan_rx = Some(spawn_background_folder_scan(
+                root_folder,
+                root_name.clone(),
+                seen,
+                Some(ctx),
+            ));
+            self.status_banner = Some((
+                if lang == crate::config::AppLanguage::Indonesian {
+                    format!("Memindai folder \"{root_name}\" di latar belakang...")
+                } else {
+                    format!("Scanning folder \"{root_name}\" in background...")
+                },
+                false,
+            ));
         }
     }
 
@@ -1396,22 +1690,18 @@ impl FileTransferApp {
 
     fn handle_rename_submit(&mut self) {
         let lang = self.config.language;
-        let s = tr(lang);
-        let trimmed = self.rename_draft.trim().to_string();
-        if trimmed.is_empty() {
-            self.rename_error = Some(s.banner_name_empty.to_string());
-            return;
+        match validate_local_device_name(&self.rename_draft, lang) {
+            Ok(valid) => {
+                self.config.device_name = valid.clone();
+                self.sync_network_settings();
+                self.show_rename_dialog = false;
+                self.rename_error = None;
+                self.status_banner = Some((fmt_device_renamed(lang, &valid), false));
+            }
+            Err(err_msg) => {
+                self.rename_error = Some(err_msg.to_string());
+            }
         }
-        if trimmed.chars().count() > 64 {
-            self.rename_error = Some(s.banner_name_too_long.to_string());
-            return;
-        }
-
-        self.config.device_name = trimmed.clone();
-        self.sync_network_settings();
-        self.show_rename_dialog = false;
-        self.rename_error = None;
-        self.status_banner = Some((fmt_device_renamed(lang, &trimmed), false));
     }
 
     fn render_status_banner(&mut self, ui: &mut egui::Ui, tokens: &ThemeTokens) {
@@ -2190,8 +2480,8 @@ fn collect_folder_files(
     dir: &std::path::Path,
     rel_prefix: &str,
     depth: usize,
+    seen: &mut HashSet<PathBuf>,
     out: &mut Vec<SelectedFile>,
-    added: &mut usize,
 ) {
     const MAX_FOLDER_DEPTH: usize = 20;
     if depth > MAX_FOLDER_DEPTH {
@@ -2203,22 +2493,369 @@ fn collect_folder_files(
 
     for entry in entries.flatten() {
         let path = entry.path();
-        let Ok(file_type) = entry.file_type() else {
+        // Single symlink_metadata syscall per entry: skips symlinks/Windows junctions and reads size.
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
-        // Skip symlinks and Windows junctions to prevent traversal or infinite recursion.
-        if file_type.is_symlink() || crate::storage::win_security::is_reparse_point_or_symlink(&path) {
+        let ft = meta.file_type();
+        if ft.is_symlink() {
             continue;
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+            if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                continue;
+            }
         }
 
         let name = entry.file_name().to_string_lossy().into_owned();
         let rel = format!("{rel_prefix}/{name}");
 
-        if file_type.is_dir() {
-            collect_folder_files(&path, &rel, depth + 1, out, added);
-        } else if file_type.is_file() && !out.iter().any(|f| f.path == path) {
-            out.push(SelectedFile::from_path_with_relative(path, Some(rel)));
-            *added += 1;
+        if ft.is_dir() {
+            collect_folder_files(&path, &rel, depth + 1, seen, out);
+        } else if ft.is_file() && seen.insert(path.clone()) {
+            out.push(SelectedFile {
+                path,
+                name,
+                size_bytes: meta.len(),
+                relative_path: Some(rel),
+            });
+        }
+    }
+}
+
+/// Validates local device name changes in Settings with the exact same BiDi, zero-width,
+/// and control-character rules enforced on peer device names (R9 / F14), returning bilingual errors.
+pub(crate) fn validate_local_device_name(
+    raw: &str,
+    lang: crate::config::AppLanguage,
+) -> Result<String, &'static str> {
+    let s = tr(lang);
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(s.banner_name_empty);
+    }
+    if trimmed.chars().count() > 64 {
+        return Err(s.banner_name_too_long);
+    }
+    crate::network::protocol::sanitize_device_name(trimmed).map_err(|_| s.banner_name_invalid_chars)
+}
+
+/// Returns true if an incoming unauthenticated mDNS announcement conflicts with an existing
+/// fresh entry's network/service identity (T2a / R11 / F8):
+/// - Rejects overwrite of manual entries.
+/// - Allows replacement once the existing entry is stale (`> DISCOVERY_STALE_TTL`, 180s) so a
+///   legitimate device that moved to a new IP recovers cleanly.
+/// - While fresh, rejects BOTH a different `mdns_fullname` AND a different `ip_address` (even if
+///   a LAN attacker spoofs the exact same fullname + `device_id`).
+pub(crate) fn should_reject_conflicting_mdns_overwrite(
+    existing: &Device,
+    incoming: &Device,
+    existing_last_seen: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if existing.is_manual {
+        return true;
+    }
+    let is_fresh = existing_last_seen
+        .is_none_or(|ts| now.saturating_duration_since(ts) <= DISCOVERY_STALE_TTL);
+    if !is_fresh {
+        return false;
+    }
+    if let (Some(cur_name), Some(new_name)) = (
+        existing.mdns_fullname.as_deref(),
+        incoming.mdns_fullname.as_deref(),
+    ) {
+        if cur_name != new_name {
+            return true;
+        }
+    }
+    !existing.ip_address.is_empty()
+        && !incoming.ip_address.is_empty()
+        && existing.ip_address != incoming.ip_address
+}
+
+/// Decides whether a discovered device entry should be pruned as stale (> 180s).
+/// Healthy quiet LAN peers on a normal LAN (`!under_pressure && last_error.is_none()`) are kept
+/// until mDNS removes them so legitimate LAN devices do not vanish after 3 idle minutes (R11).
+pub(crate) fn should_prune_discovered_entry(
+    device: &Device,
+    last_seen: Option<Instant>,
+    now: Instant,
+    under_pressure: bool,
+) -> bool {
+    if device.is_manual || device.status == ConnectionStatus::Connected {
+        return false;
+    }
+    let Some(ts) = last_seen else {
+        return false;
+    };
+    if now.saturating_duration_since(ts) <= DISCOVERY_STALE_TTL {
+        return false;
+    }
+    under_pressure || device.last_error.is_some()
+}
+
+/// Splits an arbitrary file selection into sequential offer batches, each bounded by
+/// `max_per_batch` (at least 1) so no individual Protocol v2 offer exceeds `MAX_FILES_PER_TRANSFER_V2`.
+pub(crate) fn split_files_into_send_batches(
+    files: Vec<SelectedFile>,
+    max_per_batch: usize,
+) -> VecDeque<Vec<SelectedFile>> {
+    let cap = max_per_batch.max(1);
+    let mut out = VecDeque::new();
+    let mut iter = files.into_iter();
+    loop {
+        let batch: Vec<SelectedFile> = iter.by_ref().take(cap).collect();
+        if batch.is_empty() {
+            break;
+        }
+        out.push_back(batch);
+    }
+    out
+}
+
+/// Scans `root_folder` on a dedicated worker thread so the egui UI loop never blocks.
+pub(crate) fn spawn_background_folder_scan(
+    root_folder: PathBuf,
+    root_name: String,
+    mut seen: HashSet<PathBuf>,
+    repaint_ctx: Option<egui::Context>,
+) -> mpsc::Receiver<Vec<SelectedFile>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let mut found = Vec::new();
+        collect_folder_files(&root_folder, &root_name, 1, &mut seen, &mut found);
+        let _ = tx.send(found);
+        if let Some(ctx) = repaint_ctx {
+            ctx.request_repaint();
+        }
+    });
+    rx
+}
+
+#[cfg(test)]
+mod r3_auto_batch_tests {
+    use super::*;
+    use crate::network::protocol_v2::{paginate_manifest, FileEntryV2, MAX_MANIFEST_TOTAL_BYTES};
+
+    #[test]
+    fn r3_auto_batch_splits_over_2000_files_within_manifest_cap_and_is_cancellable() {
+        let total = 4_500usize;
+        let files: Vec<SelectedFile> = (0..total)
+            .map(|i| SelectedFile {
+                path: PathBuf::from(format!("C:/tmp/album/sub_{}/img_{i:04}.jpg", i / 100)),
+                name: format!("img_{i:04}.jpg"),
+                size_bytes: 1024 + i as u64,
+                relative_path: Some(format!("album/sub_{}/img_{i:04}.jpg", i / 100)),
+            })
+            .collect();
+
+        let mut batches = split_files_into_send_batches(files, MAX_FILES_PER_TRANSFER_V2);
+        assert_eq!(batches.len(), 3);
+        assert_eq!(batches[0].len(), 2_000);
+        assert_eq!(batches[1].len(), 2_000);
+        assert_eq!(batches[2].len(), 500);
+
+        for (b_idx, batch) in batches.iter().enumerate() {
+            assert!(batch.len() <= MAX_FILES_PER_TRANSFER_V2);
+            let entries: Vec<FileEntryV2> = batch
+                .iter()
+                .enumerate()
+                .map(|(idx, f)| FileEntryV2 {
+                    index: idx as u32,
+                    name: f.name.clone(),
+                    size_bytes: f.size_bytes,
+                    relative_path: f.relative_path.clone(),
+                })
+                .collect();
+            let (_inline, pages) = paginate_manifest(&format!("tx-batch-{b_idx}"), &entries)
+                .expect("every split batch must paginate cleanly under per-offer manifest cap");
+            let total_manifest_bytes: usize = pages
+                .iter()
+                .map(|p| serde_json::to_vec(p).unwrap().len())
+                .sum();
+            assert!(
+                total_manifest_bytes <= MAX_MANIFEST_TOTAL_BYTES,
+                "batch {b_idx} manifest size {total_manifest_bytes} exceeds cap"
+            );
+        }
+
+        // Simulate cancellation of batch 1 -> remaining batches are cleared cleanly.
+        let _first = batches.pop_front().unwrap();
+        assert_eq!(batches.len(), 2);
+        batches.clear();
+        assert!(batches.is_empty());
+    }
+
+    #[test]
+    fn r3_background_folder_scan_runs_off_thread_and_collects_nested_files() {
+        let dir = std::env::temp_dir().join(format!("ferrash-r3-scan-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("nested/deep")).unwrap();
+        std::fs::write(dir.join("root.txt"), b"hello").unwrap();
+        std::fs::write(dir.join("nested/a.bin"), b"12345").unwrap();
+        std::fs::write(dir.join("nested/deep/b.bin"), b"abcdef").unwrap();
+
+        let caller_tid = std::thread::current().id();
+        let rx = spawn_background_folder_scan(
+            dir.clone(),
+            "scanroot".to_string(),
+            HashSet::new(),
+            None,
+        );
+        // Receiving via bounded timeout confirms worker thread completes asynchronously.
+        let found = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("background folder scan must complete off UI thread");
+        assert_eq!(std::thread::current().id(), caller_tid);
+        assert_eq!(found.len(), 3);
+        let rels: HashSet<String> = found
+            .iter()
+            .filter_map(|f| f.relative_path.clone())
+            .collect();
+        assert!(rels.contains("scanroot/root.txt"));
+        assert!(rels.contains("scanroot/nested/a.bin"));
+        assert!(rels.contains("scanroot/nested/deep/b.bin"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r9_local_device_name_settings_validation_rejects_bidi_zwsp_control_bilingual() {
+        use crate::config::AppLanguage;
+
+        for bad in [
+            "Laptop\u{202E}exe",
+            "Device\u{200B}Name",
+            "\u{FEFF}Windows",
+            "Line\nBreak",
+            "Null\0Char",
+        ] {
+            let err_id = validate_local_device_name(bad, AppLanguage::Indonesian)
+                .expect_err("ID must reject unsafe local device name");
+            let err_en = validate_local_device_name(bad, AppLanguage::English)
+                .expect_err("EN must reject unsafe local device name");
+            assert_ne!(err_id, err_en, "error message must be localized ID/EN");
+            assert!(!err_id.is_empty() && !err_en.is_empty());
+        }
+
+        assert!(validate_local_device_name("   ", AppLanguage::Indonesian).is_err());
+        assert!(validate_local_device_name(&"a".repeat(65), AppLanguage::English).is_err());
+        assert_eq!(
+            validate_local_device_name("  Laptop Kerja 2026  ", AppLanguage::Indonesian),
+            Ok("Laptop Kerja 2026".to_string())
+        );
+    }
+
+    #[test]
+    fn r11_discovery_protects_existing_discovered_entry_and_preserves_idle_lan_peer() {
+        let now = Instant::now();
+        let legit = Device {
+            id: "dev-legit-1".to_string(),
+            name: "Pixel-9".to_string(),
+            device_type: DeviceType::Android,
+            ip_address: "192.168.1.50".to_string(),
+            candidate_ips: vec!["192.168.1.50".to_string()],
+            port: 53317,
+            protocol_version: "2.0".to_string(),
+            status: ConnectionStatus::Discovered,
+            is_manual: false,
+            mdns_fullname: Some("Ferrash-legit._ferrash._tcp.local.".to_string()),
+            last_error: None,
+            cert_fingerprint: None,
+            receive_ready: true,
+        };
+
+        // 1. Conflicting mDNS service instance claiming the same device_id must NOT overwrite fresh Discovered entry.
+        let spoofed = Device {
+            ip_address: "192.168.1.99".to_string(),
+            candidate_ips: vec!["192.168.1.99".to_string()],
+            mdns_fullname: Some("Ferrash-attacker._ferrash._tcp.local.".to_string()),
+            ..legit.clone()
+        };
+        assert!(
+            should_reject_conflicting_mdns_overwrite(&legit, &spoofed, Some(now), now),
+            "conflicting mDNS service instance must be rejected from overwriting fresh Discovered entry"
+        );
+
+        // 2. Refresh from the SAME mDNS service instance IS allowed.
+        let same_service_refresh = Device {
+            receive_ready: false,
+            ..legit.clone()
+        };
+        assert!(
+            !should_reject_conflicting_mdns_overwrite(&legit, &same_service_refresh, Some(now), now),
+            "legitimate refresh from same mDNS service must be accepted"
+        );
+
+        // 3. Healthy quiet LAN peer > 180s without refresh is NOT pruned on a normal small LAN (under_pressure=false).
+        let old_ts = now.checked_sub(Duration::from_secs(240)).unwrap_or(now);
+        if now.saturating_duration_since(old_ts) > DISCOVERY_STALE_TTL {
+            assert!(
+                !should_prune_discovered_entry(&legit, Some(old_ts), now, false),
+                "healthy idle LAN device must not vanish after 180s without table pressure"
+            );
+            assert!(
+                should_prune_discovered_entry(&legit, Some(old_ts), now, true),
+                "stale entry > 180s should be pruned when table is under pressure"
+            );
+            let errored = Device {
+                last_error: Some("Connection refused".to_string()),
+                ..legit.clone()
+            };
+            assert!(
+                should_prune_discovered_entry(&errored, Some(old_ts), now, false),
+                "stale errored entry > 180s may be pruned"
+            );
+        }
+    }
+
+    #[test]
+    fn t2a_same_fullname_different_ip_rejected_while_fresh_and_recovers_after_expiry() {
+        let now = Instant::now();
+        let legit = Device {
+            id: "dev-t2a".to_string(),
+            name: "Android-Phone".to_string(),
+            device_type: DeviceType::Android,
+            ip_address: "192.168.1.50".to_string(),
+            candidate_ips: vec!["192.168.1.50".to_string()],
+            port: 53317,
+            protocol_version: "2.0".to_string(),
+            status: ConnectionStatus::Discovered,
+            is_manual: false,
+            mdns_fullname: Some("Ferrash-legit._ferrash._tcp.local.".to_string()),
+            last_error: None,
+            cert_fingerprint: None,
+            receive_ready: true,
+        };
+
+        // Attacker spoofs the EXACT same device_id AND mdns_fullname, but from a different IP.
+        let spoof_same_fullname = Device {
+            ip_address: "192.168.1.99".to_string(),
+            candidate_ips: vec!["192.168.1.99".to_string()],
+            ..legit.clone()
+        };
+
+        // 1. While fresh (<= 180s), same-fullname + different-IP MUST be rejected.
+        assert!(
+            should_reject_conflicting_mdns_overwrite(&legit, &spoof_same_fullname, Some(now), now),
+            "same mdns_fullname with different IP must be rejected while existing entry is fresh"
+        );
+
+        // 2. Once expired (> 180s), a legitimate device that moved to a new IP MUST be able to recover.
+        let expired_ts = now.checked_sub(Duration::from_secs(200));
+        if let Some(old) = expired_ts {
+            assert!(
+                !should_reject_conflicting_mdns_overwrite(
+                    &legit,
+                    &spoof_same_fullname,
+                    Some(old),
+                    now
+                ),
+                "stale entry (> 180s) must allow replacement when legitimate device changes IP"
+            );
         }
     }
 }

@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Version-2.1.0-4A86F7?style=flat-square" alt="Version: 2.1.0" />
+  <img src="https://img.shields.io/badge/Version-2.1.1-4A86F7?style=flat-square" alt="Version: 2.1.1" />
   <img src="https://img.shields.io/badge/Platform-Windows%20%7C%20Android-4A86F7?style=flat-square" alt="Platform: Windows and Android" />
   <img src="https://img.shields.io/badge/Protocol-v2%20(ferrash%2F2)-34D399?style=flat-square" alt="Protocol: v2 (ferrash/2)" />
   <img src="https://img.shields.io/badge/Transport-TLS%201.3%20%2B%20mTLS-F59E0B?style=flat-square" alt="Transport: TLS 1.3 + mTLS" />
@@ -28,10 +28,10 @@ Ferrash uses **Protocol v2 (`ferrash/2`)** over mandatory **TLS 1.3** with mutua
 
 ## Implemented Features
 
-- **Bidirectional File & Folder Transfers**: Send single files, multi-file batches, or recursive folder trees (preserving subdirectory structure on both Windows NTFS and Android `MediaStore.Downloads` / SAF) up to **2,000 files** per offer.
+- **Bidirectional File & Folder Transfers**: Send single files, multi-file batches, or recursive folder trees (preserving subdirectory structure on both Windows NTFS and Android `MediaStore.Downloads` / SAF) up to **2,000 files** per offer on **Protocol v2 (`ferrash/2`)** *(legacy v1 peers are capped at 500 files per offer)*. On Windows, large folder scans run asynchronously off the UI thread with virtualized list rendering, and selections exceeding 2,000 files are automatically split into sequential compliant batches (cancellable at any time).
 - **Resumable Transfers**: Interrupted transfers persist verified partial progress across network drops and app restarts, exposing **Resume**, **Retry from beginning**, and **Cancel** actions. On Android, active transfers can also be paused manually from the app or notification shade.
 - **Smart Connection Diagnostics**: Replaces generic *"Device unreachable"* errors with stage-by-stage diagnostics (`Discovery → Address Resolution → TCP → TLS → Handshake → Transfer`), structured error codes, suggested fixes, expandable non-sensitive technical details, and a read-only **Run Diagnostics** check.
-- **Persistent Identity & QR Pairing**: Generates an ECDSA P-256 identity once per device, stored with **Windows DPAPI + owner-only NTFS ACLs** and **Android Keystore AES-256-GCM wrapping**. Supports explicit first-time trust confirmation, QR pairing (`ferrash://pair?v=1&...`), fingerprint pinning, and immediate revocation.
+- **Persistent Identity & QR Pairing**: Generates an ECDSA P-256 identity once per device, stored with **Windows DPAPI + owner-only NTFS ACLs** and **Android Keystore AES-256-GCM wrapping** *(fail-closed on Android for new/reset identities; legacy plaintext `.p12` files migrate automatically with a persistent UI warning, safe cleanup once encrypted storage is verified, and a confirmation-guarded reset option)*. Supports explicit first-time trust confirmation, in-app QR pairing (`ferrash://pair?v=1&...`) via Android's built-in camera scanner (`CameraX` + `ZXing`, optional camera hardware) or manual code paste, fingerprint pinning, and immediate revocation. External `ferrash://` deep links are intentionally disabled so third-party apps/webpages cannot silently add trusted devices.
 - **Trusted Devices & Background Auto Accept**: Off by default. When enabled, cryptographically trusted peers are accepted automatically in background receiver tasks (even when the Windows window is minimized) while unknown devices still require manual approval.
 - **Automatic Discovery & Manual Connect**: Discovers nearby Ferrash peers via mDNS (`_ferrash._tcp.local.`) with dual-stack IPv4/IPv6 support and receiver readiness hints (`ready=1|0`), plus manual IP + port fallback.
 - **Native UI & Android Transfer Notification**: Consistent dark and light themes across Windows and Android, bilingual interface (Indonesian & English), and a compact Android foreground-service transfer notification with progress, speed, ETA, and inline controls.
@@ -69,12 +69,12 @@ For detailed module layouts, threat boundaries, and wire specifications, see:
 ## Installation
 
 ### Windows
-1. Download `Ferrash-v2.1.0-windows-x64.zip` (portable) or `Ferrash-v2.1.0-windows-x64-setup.exe` (installer) from [GitHub Releases](https://github.com/king1zams/Ferrash/releases).
+1. Download `Ferrash-v2.1.1-windows-x64.zip` (portable) or `Ferrash-v2.1.1-windows-x64-setup.exe` (installer) from [GitHub Releases](https://github.com/king1zams/Ferrash/releases).
 2. Extract and launch `Ferrash.exe` (or run the installer).
 3. When prompted by Windows Defender Firewall on first launch, allow access on **Private networks** (TCP `53317` and mDNS UDP `5353`).
 
 ### Android
-1. Download `Ferrash-v2.1.0-android.apk` from [GitHub Releases](https://github.com/king1zams/Ferrash/releases).
+1. Download `Ferrash-v2.1.1-android.apk` from [GitHub Releases](https://github.com/king1zams/Ferrash/releases).
 2. Install the APK on your Android device (allow installs from your browser or file manager if prompted).
 3. Open **Ferrash**.
 
@@ -93,22 +93,24 @@ For detailed module layouts, threat boundaries, and wire specifications, see:
 
 ---
 
-## Benchmarks (Measured)
+## Benchmarks (Measured — v2.1.0 Baseline)
 
-All results below were measured with **full TLS 1.3 encryption**, **streaming SHA-256 verification**, and **atomic disk commit** on an Intel Core i5-6200U Windows 11 laptop and a Samsung Galaxy A16 (`SM-A165F`, Android 17) over 2.4 GHz `802.11n` Wi-Fi (`58–65 Mbps` PHY) and localhost loopback. Full multi-run tables, CPU/RAM measurements, untested scenarios, and reproduction commands are in [BENCHMARKS.md](BENCHMARKS.md).
+All results below were measured on the `v2.1.0` baseline with **full TLS 1.3 encryption**, **streaming SHA-256 verification**, and **atomic disk commit** on an Intel Core i5-6200U Windows 11 laptop (2 cores / 4 logical threads) and a Samsung Galaxy A16 (`SM-A165F`, Android 17) over 2.4 GHz `802.11n` Wi-Fi (`58–65 Mbps` PHY) and localhost loopback. Throughput is reported in binary **MiB/s** (`1 MiB = 1,048,576 bytes`). Full multi-run tables, average-speed methodology, CPU/RAM measurements, untested scenarios, and reproduction commands are in [BENCHMARKS.md](BENCHMARKS.md).
 
 | Environment & Workload | Protocol / Chunk | Runs | Avg Time | Avg Speed |
 | :--- | :--- | ---: | ---: | ---: |
-| **Real 2.4 GHz Wi-Fi** (`Windows → Android`, `16 MiB` single) | v1 / 64 KiB | 2 | 6,476.4 ms | 2.49 MB/s |
-| **Real 2.4 GHz Wi-Fi** (`Windows → Android`, `16 MiB` single) | v2 / 64 KiB | 2 | 5,306.3 ms | 3.03 MB/s |
-| **Real 2.4 GHz Wi-Fi** (`Windows → Android`, `16 MiB` single) | v2 / 128 KiB | 2 | 4,647.0 ms | **3.45 MB/s** |
-| **USB `adb forward` pipeline ceiling** (`Windows → Android`, `16 MiB`) | v2 / 64 KiB | 2 | 1,503.4 ms | **10.64 MB/s** |
-| **Windows Loopback** (`Rust --release`, `32 MiB` single) | v2 / 64 KiB | 3 | 609.06 ms | **52.55 MB/s** |
-| **Windows Loopback** (`Rust --release`, `Folder 25 files / 4.88 MiB`) | v2 / 64 KiB | 3 | 324.66 ms | 15.06 MB/s |
-| **Android Kotlin Loopback** (`16 MiB` single) | v2 / 64 KiB | 3 | 1,015.15 ms | **18.82 MB/s** |
-| **Android Kotlin Loopback** (`Folder 25 files / 4.88 MiB`) | v2 / 64 KiB | 3 | 561.89 ms | 8.70 MB/s |
+| **Real 2.4 GHz Wi-Fi** (`Windows → Android`, `16 MiB` single) | v1 / 64 KiB | 2 | 6,476.4 ms | 2.49 MiB/s |
+| **Real 2.4 GHz Wi-Fi** (`Windows → Android`, `16 MiB` single) | v2 / 64 KiB | 2 | 5,306.3 ms | 3.03 MiB/s |
+| **Real 2.4 GHz Wi-Fi** (`Windows → Android`, `16 MiB` single) | v2 / 128 KiB | 2 | 4,647.0 ms | **3.45 MiB/s** |
+| **USB `adb forward` pipeline ceiling** (`Windows → Android`, `16 MiB`) | v2 / 64 KiB | 2 | 1,503.4 ms | **10.64 MiB/s** |
+| **Windows Loopback** (`Rust --release`, `32 MiB` single) | v2 / 64 KiB | 3 | 609.06 ms | **52.55 MiB/s** |
+| **Windows Loopback** (`Rust --release`, `Folder 25 files / 4.88 MiB`) | v2 / 64 KiB | 3 | 324.66 ms | 15.06 MiB/s |
+| **Android Kotlin Loopback** (`16 MiB` single) | v2 / 64 KiB | 3 | 1,015.15 ms | **15.76 MiB/s** *(from avg time; per-run mean 18.82 MiB/s)* |
+| **Android Kotlin Loopback** (`Folder 25 files / 4.88 MiB`) | v2 / 64 KiB | 3 | 561.89 ms | 8.70 MiB/s |
 | **Connection Setup — Real Wi-Fi IPv4** (TCP + TLS 1.3 + `ferrash/2`) | v2 | 5 | **75.5 ms** | — |
 | **Active Rust Engine RAM** (sender + receiver in-process benchmark) | v2 | — | — | **46.0 MB peak WS** |
+
+> *Note:* Starting in `v2.1.1`, Ferrash peers negotiate **128 KiB** chunks by default (`PREFERRED_CHUNK_BYTES = 128 KiB`) and bound the Windows Overview scanning spinner to 4 seconds. Updated post-`v2.1.1` standby CPU and live Wi-Fi benchmarks require fresh measurement on real hardware.
 
 ---
 
@@ -151,13 +153,11 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for contributor guidelines and benchmark 
 ### Current Limitations
 - **Local network only**: Both devices must be on the same LAN/Wi-Fi subnet without client isolation.
 - **Android idle background freeze**: Devices with aggressive power management (e.g., Samsung One UI) freeze idle background apps; Ferrash advertises `ready=0` when backgrounded idle and resumes receiving when brought to the foreground (active transfers continue in the background via a foreground service).
-- **Windows idle GUI CPU**: The Windows `egui` window uses periodic repaints (~17% CPU on a 2-core i5-6200U while visible and idle) and is targeted for repaint throttling.
 - **Windows manual Pause button**: Windows supports Resume, Retry from beginning, and Cancel on interrupted transfers; an explicit Pause button on active outbound transfers is currently available on Android only.
 - **Session-only transfer history**: Transfer history is not yet persisted across restarts.
 - **Windows "Open at startup"**: Setting is saved in `config.json`, while Windows Registry startup integration is not yet implemented.
 
 ### Planned Roadmap
-- Idle GUI repaint throttling on Windows to reduce standby CPU usage.
 - Manual Pause button on Windows outbound transfers.
 - Persistent transfer history storage.
 - Windows Registry autostart integration.

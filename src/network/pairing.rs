@@ -15,6 +15,8 @@ use std::net::IpAddr;
 
 pub const PAIRING_URI_SCHEME: &str = "ferrash://pair?";
 pub const PAIRING_PAYLOAD_VERSION: &str = "1";
+/// Maximum total length of a pairing URI accepted by the parser (F13).
+pub const MAX_PAIRING_URI_BYTES: usize = 1024;
 
 /// Payload pairing out-of-band lintas platform Windows <-> Android.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -45,13 +47,19 @@ impl PairingPayload {
         uri
     }
 
-    /// Mem-parsing dan memvalidasi secara ketat URI `ferrash://pair?v=1&...`.
+    /// Mem-parsing dan memvalidasi secara ketat URI `ferrash://pair?v=1&...` (F13).
     pub fn parse_uri(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
+        if trimmed.len() > MAX_PAIRING_URI_BYTES {
+            return Err(format!(
+                "Pairing URI exceeds maximum allowed length ({MAX_PAIRING_URI_BYTES} bytes)."
+            ));
+        }
         let query = trimmed
             .strip_prefix(PAIRING_URI_SCHEME)
             .ok_or_else(|| "Invalid pairing code format (expected ferrash://pair?...)".to_string())?;
 
+        let mut seen_keys = std::collections::HashSet::new();
         let mut version: Option<String> = None;
         let mut id: Option<String> = None;
         let mut name: Option<String> = None;
@@ -67,6 +75,9 @@ impl PairingPayload {
             let (k, v) = pair
                 .split_once('=')
                 .ok_or_else(|| "Malformed pairing parameter.".to_string())?;
+            if !seen_keys.insert(k) {
+                return Err(format!("Duplicate parameter '{k}' in pairing code."));
+            }
             let decoded = percent_decode(v)?;
             match k {
                 "v" => version = Some(decoded),

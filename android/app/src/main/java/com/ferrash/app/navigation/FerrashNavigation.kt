@@ -423,7 +423,9 @@ fun FerrashAppScaffold(
                             onDiscoveryToggle = viewModel::setDiscoveryEnabled,
                             onReceiveReadyToggle = viewModel::setReceiveReady,
                             onDefaultConflictChange = viewModel::updateDefaultConflictResolution,
-                            onSelectCustomFolder = viewModel::setCustomReceiveFolder
+                            onSelectCustomFolder = viewModel::setCustomReceiveFolder,
+                            onResetIdentity = viewModel::resetIdentityStorage,
+                            onRemoveLegacyPlaintext = viewModel::removeLegacyPlaintextIdentity
                         )
                     }
                 }

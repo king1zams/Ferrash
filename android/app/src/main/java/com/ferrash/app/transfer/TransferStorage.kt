@@ -130,10 +130,30 @@ interface TransferDestinationStorage {
 
     fun availableFreeBytes(): Long = Long.MAX_VALUE
 
+    /**
+     * Returns the UTF-8 byte length of the actual destination base directory path used by this
+     * storage backend (MediaStore Downloads/Ferrash, SAF tree path, or concrete directory) for
+     * pre-approval `PATH_MAX` validation (T3 / R8).
+     */
+    fun destinationBasePathByteLength(): Int = 0
+
     fun checkSufficientStorage(requiredBytes: Long) {
-        if (requiredBytes <= 0L) return
+        if (requiredBytes < 0L) {
+            throw FerrashProtocolV2Exception(
+                FerrashErrorCode.INSUFFICIENT_STORAGE,
+                "Invalid negative transfer size ($requiredBytes B)."
+            )
+        }
+        if (requiredBytes == 0L) return
+        if (Long.MAX_VALUE - requiredBytes < STORAGE_SAFETY_MARGIN_BYTES) {
+            throw FerrashProtocolV2Exception(
+                FerrashErrorCode.INSUFFICIENT_STORAGE,
+                "Requested transfer size overflows storage capacity check."
+            )
+        }
+        val needed = requiredBytes + STORAGE_SAFETY_MARGIN_BYTES
         val free = availableFreeBytes()
-        if (free != Long.MAX_VALUE && free < requiredBytes + STORAGE_SAFETY_MARGIN_BYTES) {
+        if (free != Long.MAX_VALUE && free < needed) {
             throw FerrashProtocolV2Exception(
                 FerrashErrorCode.INSUFFICIENT_STORAGE,
                 "Insufficient storage: need $requiredBytes B, available $free B."
@@ -211,6 +231,11 @@ class DirectoryTransferStorage(
         return baseDir.usableSpace.takeIf { it > 0L } ?: Long.MAX_VALUE
     }
 
+    override fun destinationBasePathByteLength(): Int {
+        return runCatching { baseDir.canonicalPath }.getOrElse { baseDir.absolutePath }
+            .toByteArray(Charsets.UTF_8).size
+    }
+
     override fun findExistingConflicts(fileNames: List<String>): List<String> {
         if (!baseDir.exists()) return emptyList()
         return fileNames.filter { name ->
@@ -264,54 +289,70 @@ class DirectoryTransferStorage(
             throw IOException("Gagal membuat folder penyimpanan.")
         }
 
-        // Resolve & create every intermediate directory while rejecting symlinks & escapes.
+        // Resolve & create every intermediate directory while rejecting symlinks & escapes;
+        // track newly created dirs so empty directories are cleaned up if commit fails (F12).
         var targetDir = canonicalBase
-        for (seg in parentSegments) {
-            val next = File(targetDir, seg)
-            if (next.exists() && runCatching { Files.isSymbolicLink(next.toPath()) }.getOrDefault(false)) {
+        val newlyCreatedDirs = ArrayList<File>()
+        try {
+            for (seg in parentSegments) {
+                val next = File(targetDir, seg)
+                if (next.exists() && runCatching { Files.isSymbolicLink(next.toPath()) }.getOrDefault(false)) {
+                    tempPart.abort()
+                    throw FerrashProtocolV2Exception(
+                        FerrashErrorCode.INVALID_PATH_OR_FILENAME,
+                        "Symlink directory traversal blocked at segment '$seg'."
+                    )
+                }
+                if (!next.exists()) {
+                    if (!next.mkdir()) {
+                        tempPart.abort()
+                        throw IOException("Gagal membuat subfolder '$seg'.")
+                    }
+                    newlyCreatedDirs.add(next)
+                }
+                verifyContainment(canonicalBase, next)
+                targetDir = next.canonicalFile
+            }
+
+            val target = resolveSafeDestination(targetDir, safeLeaf, resolution)
+            verifyContainment(canonicalBase, target)
+            if (target.exists() && runCatching { Files.isSymbolicLink(target.toPath()) }.getOrDefault(false)) {
                 tempPart.abort()
                 throw FerrashProtocolV2Exception(
                     FerrashErrorCode.INVALID_PATH_OR_FILENAME,
-                    "Symlink directory traversal blocked at segment '$seg'."
+                    "Target file is a symbolic link and cannot be overwritten."
                 )
             }
-            if (!next.exists() && !next.mkdir()) {
-                tempPart.abort()
-                throw IOException("Gagal membuat subfolder '$seg'.")
-            }
-            verifyContainment(canonicalBase, next)
-            targetDir = next.canonicalFile
-        }
 
-        val target = resolveSafeDestination(targetDir, safeLeaf, resolution)
-        verifyContainment(canonicalBase, target)
-        if (target.exists() && runCatching { Files.isSymbolicLink(target.toPath()) }.getOrDefault(false)) {
-            tempPart.abort()
-            throw FerrashProtocolV2Exception(
-                FerrashErrorCode.INVALID_PATH_OR_FILENAME,
-                "Target file is a symbolic link and cannot be overwritten."
-            )
-        }
+            if (target.exists()) {
+                if (resolution != ConflictResolution.REPLACE) {
+                    tempPart.abort()
+                    throw IOException("File '$safeLeaf' sudah ada dan penimpaan dibatalkan.")
+                }
+                if (!target.delete()) {
+                    tempPart.abort()
+                    throw IOException("Gagal mengganti file lama '$safeLeaf'.")
+                }
+            }
 
-        if (target.exists()) {
-            if (resolution != ConflictResolution.REPLACE) {
-                tempPart.abort()
-                throw IOException("File '$safeLeaf' sudah ada dan penimpaan dibatalkan.")
+            if (!tempPart.file.renameTo(target)) {
+                tempPart.file.inputStream().use { input ->
+                    target.outputStream().use { output -> input.copyTo(output, 256 * 1024) }
+                }
+                tempPart.file.delete()
             }
-            if (!target.delete()) {
-                tempPart.abort()
-                throw IOException("Gagal mengganti file lama '$safeLeaf'.")
+            tempPart.markCommitted()
+            return if (parentSegments.isEmpty()) target.name else "${parentSegments.joinToString("/")}/${target.name}"
+        } catch (e: Exception) {
+            for (dir in newlyCreatedDirs.asReversed()) {
+                runCatching {
+                    if (dir.isDirectory && dir.list()?.isEmpty() == true) {
+                        dir.delete()
+                    }
+                }
             }
+            throw e
         }
-
-        if (!tempPart.file.renameTo(target)) {
-            tempPart.file.inputStream().use { input ->
-                target.outputStream().use { output -> input.copyTo(output, 256 * 1024) }
-            }
-            tempPart.file.delete()
-        }
-        tempPart.markCommitted()
-        return if (parentSegments.isEmpty()) target.name else "${parentSegments.joinToString("/")}/${target.name}"
     }
 
     private fun resolveSafeDestination(
@@ -378,6 +419,25 @@ class AndroidTransferStorage(
         val statDir = Environment.getExternalStorageDirectory() ?: context.noBackupFilesDir
         StatFs(statDir.absolutePath).availableBytes
     }.getOrDefault(Long.MAX_VALUE)
+
+    override fun destinationBasePathByteLength(): Int {
+        val treeUri = customTreeUriProvider()
+        if (treeUri != null) {
+            val resolved = runCatching {
+                val raw = Uri.decode(treeUri.lastPathSegment ?: treeUri.path ?: treeUri.toString())
+                val rel = raw.substringAfter(':', raw).trimStart('/')
+                "/storage/emulated/0/$rel"
+            }.getOrElse { Uri.decode(treeUri.toString()) }
+            return resolved.toByteArray(Charsets.UTF_8).size
+        }
+        val downloadsPath = runCatching {
+            File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS),
+                "Ferrash"
+            ).absolutePath
+        }.getOrElse { "/storage/emulated/0/Download/Ferrash" }
+        return downloadsPath.toByteArray(Charsets.UTF_8).size
+    }
 
     override fun findExistingConflicts(fileNames: List<String>): List<String> =
         findExistingConflictsWithPaths(fileNames.map { it to null })
@@ -496,47 +556,58 @@ class AndroidTransferStorage(
         safeName: String,
         resolution: ConflictResolution
     ): String {
-        var dir = DocumentFile.fromTreeUri(context, treeUri)
+        val rootDir = DocumentFile.fromTreeUri(context, treeUri)
             ?: throw IOException("Folder SAF yang dipilih tidak lagi dapat diakses.")
 
-        for (seg in parentSegments) {
-            val existingSub = dir.findFile(seg)
-            dir = when {
-                existingSub != null && existingSub.isDirectory -> existingSub
-                existingSub == null -> dir.createDirectory(seg)
-                    ?: throw IOException("Tidak dapat membuat subfolder '$seg' di folder SAF.")
-                else -> throw IOException("Konflik nama subfolder '$seg' dengan file yang sudah ada.")
-            }
-        }
-
-        val existing = dir.findFile(safeName)
-        val finalName = if (existing == null) {
-            safeName
-        } else {
-            when (resolution) {
-                ConflictResolution.CANCEL ->
-                    throw IOException("File '$safeName' sudah ada di folder tujuan.")
-                ConflictResolution.REPLACE -> {
-                    existing.delete()
-                    safeName
+        var dir = rootDir
+        val newlyCreatedDirs = ArrayList<DocumentFile>()
+        var createdFile: DocumentFile? = null
+        try {
+            for (seg in parentSegments) {
+                val existingSub = dir.findFile(seg)
+                dir = when {
+                    existingSub != null && existingSub.isDirectory -> existingSub
+                    existingSub == null -> {
+                        val made = dir.createDirectory(seg)
+                            ?: throw IOException("Tidak dapat membuat subfolder '$seg' di folder SAF.")
+                        newlyCreatedDirs.add(made)
+                        made
+                    }
+                    else -> throw IOException("Konflik nama subfolder '$seg' dengan file yang sudah ada.")
                 }
-                ConflictResolution.RENAME -> findUniqueName(safeName) { dir.findFile(it) != null }
             }
+
+            val existing = dir.findFile(safeName)
+            val finalName = if (existing == null) {
+                safeName
+            } else {
+                when (resolution) {
+                    ConflictResolution.CANCEL ->
+                        throw IOException("File '$safeName' sudah ada di folder tujuan.")
+                    ConflictResolution.REPLACE -> {
+                        existing.delete()
+                        safeName
+                    }
+                    ConflictResolution.RENAME -> findUniqueName(safeName) { dir.findFile(it) != null }
+                }
+            }
+
+            val mime = guessMimeType(finalName)
+            val created = dir.createFile(mime, finalName)
+                ?: throw IOException("Tidak dapat membuat file '$finalName' di folder SAF.")
+            createdFile = created
+
+            context.contentResolver.openOutputStream(created.uri)?.use { out ->
+                FileInputStream(sourceFile).use { input -> input.copyTo(out, 256 * 1024) }
+            } ?: throw IOException("Gagal membuka stream penulisan SAF untuk '$finalName'.")
+
+            val resolvedLeaf = created.name ?: finalName
+            return if (parentSegments.isEmpty()) resolvedLeaf else "${parentSegments.joinToString("/")}/$resolvedLeaf"
+        } catch (e: Exception) {
+            runCatching { createdFile?.delete() }
+            cleanupEmptySafDirectories(newlyCreatedDirs)
+            throw e
         }
-
-        val mime = guessMimeType(finalName)
-        val created = dir.createFile(mime, finalName)
-            ?: throw IOException("Tidak dapat membuat file '$finalName' di folder SAF.")
-
-        context.contentResolver.openOutputStream(created.uri)?.use { out ->
-            FileInputStream(sourceFile).use { input -> input.copyTo(out, 256 * 1024) }
-        } ?: run {
-            created.delete()
-            throw IOException("Gagal membuka stream penulisan SAF untuk '$finalName'.")
-        }
-
-        val resolvedLeaf = created.name ?: finalName
-        return if (parentSegments.isEmpty()) resolvedLeaf else "${parentSegments.joinToString("/")}/$resolvedLeaf"
     }
 
     private fun findMediaStoreConflicts(entries: List<Pair<String, String?>>): List<String> {
@@ -647,6 +718,20 @@ class AndroidTransferStorage(
 
     companion object {
         /**
+         * Deletes newly created empty SAF directories in reverse depth order on transfer commit failure (R8 / F12).
+         * Never removes directories that already existed or still contain files.
+         */
+        internal fun cleanupEmptySafDirectories(createdDirs: List<DocumentFile>) {
+            for (dir in createdDirs.asReversed()) {
+                runCatching {
+                    if (dir.exists() && dir.isDirectory && dir.listFiles().isEmpty()) {
+                        dir.delete()
+                    }
+                }
+            }
+        }
+
+        /**
          * Membaca metadata file terpilih dari Android Storage Access Framework (SAF) di background thread.
          * Mempertahankan nama & ekstensi asli sambil memastikan nama aman untuk Windows & Android.
          */
@@ -690,13 +775,51 @@ class AndroidTransferStorage(
 
         fun sanitizeExternalFileName(raw: String): String {
             if (ProtocolConstants.isSafeFileName(raw)) return raw
-            val cleaned = raw
-                .replace(Regex("""[<>:"/\\|?*\u0000-\u001F\u200B-\u200F\u202A-\u202E\u2066-\u2069\u061C\uFEFF]"""), "_")
+            val cleaned = buildString(raw.length) {
+                var i = 0
+                while (i < raw.length) {
+                    val cp = raw.codePointAt(i)
+                    val charCount = Character.charCount(cp)
+                    val isBad = if (charCount == 1) {
+                        val ch = raw[i]
+                        ch.isISOControl() || ch == '\u0000' || ch in "<>:\"/\\|?*" ||
+                            ProtocolConstants.isSpoofingUnicodeChar(ch) ||
+                            ProtocolConstants.isDisallowedWhitespace(ch)
+                    } else {
+                        false
+                    }
+                    if (isBad) {
+                        append('_')
+                    } else {
+                        appendCodePoint(cp)
+                    }
+                    i += charCount
+                }
+            }
                 .replace("..", "_")
                 .trim(' ', '.')
-                .take(ProtocolConstants.MAX_FILE_NAME_CHARS)
-            val candidate = cleaned.ifEmpty { "file_${UUID.randomUUID().toString().take(6)}" }
-            return if (ProtocolConstants.isSafeFileName(candidate)) candidate else "file_$candidate"
+            val truncated = takeCodePoints(cleaned, ProtocolConstants.MAX_FILE_NAME_CHARS)
+            val candidate = truncated.ifEmpty { "file_${UUID.randomUUID().toString().take(6)}" }
+            if (ProtocolConstants.isSafeFileName(candidate)) return candidate
+            val prefixed = takeCodePoints("file_$candidate", ProtocolConstants.MAX_FILE_NAME_CHARS)
+            return if (ProtocolConstants.isSafeFileName(prefixed)) {
+                prefixed
+            } else {
+                "file_${UUID.randomUUID().toString().take(8)}"
+            }
+        }
+
+        /** Truncates [input] to at most [maxCodePoints] Unicode scalar values without ever splitting a UTF-16 surrogate pair (F12). */
+        internal fun takeCodePoints(input: String, maxCodePoints: Int): String {
+            if (maxCodePoints <= 0 || input.isEmpty()) return ""
+            var cpCount = 0
+            var idx = 0
+            while (idx < input.length && cpCount < maxCodePoints) {
+                val cp = input.codePointAt(idx)
+                idx += Character.charCount(cp)
+                cpCount++
+            }
+            return input.substring(0, idx)
         }
 
         /** Mengumpulkan seluruh file di dalam folder SAF secara rekursif (terbatas kedalaman) beserta path relatifnya. */

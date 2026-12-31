@@ -17,6 +17,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
@@ -57,7 +58,10 @@ class MdnsDiscoveryManager(
     private var discoveryListener: NsdManager.DiscoveryListener? = null
     private var registeredServiceName: String? = null
 
-    private val resolveQueue = Channel<NsdServiceInfo>(capacity = Channel.UNLIMITED)
+    private val resolveQueue = Channel<NsdServiceInfo>(
+        capacity = RESOLVE_QUEUE_CAPACITY,
+        onBufferOverflow = BufferOverflow.DROP_OLDEST
+    )
     private var resolverJob: Job? = null
     private val serviceToDeviceId = ConcurrentHashMap<String, String>()
     private val activeInfoCallbacks = ConcurrentHashMap<String, Any>()
@@ -322,17 +326,19 @@ class MdnsDiscoveryManager(
 
         val deviceType = DeviceType.fromProtocolValue(attrs["dtype"]?.toString(Charsets.UTF_8))
 
-        val candidates: List<InetAddress> = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+        val candidates: List<InetAddress> = (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             info.hostAddresses.ifEmpty { listOfNotNull(info.host) }
         } else {
             listOfNotNull(info.host)
-        }
+        }).filter { isAllowedDiscoveryAddress(it) }
+        if (candidates.isEmpty()) return null
         val hostAddress = selectPreferredHostAddress(candidates) ?: return null
         val rawCandidates = candidates.mapNotNull { it.hostAddress }.distinct()
         val orderedCandidates = com.ferrash.app.network.ConnectionDiagnostics
             .parseAndOrderCandidates(rawCandidates, port)
             .first
             .map { it.raw }
+            .take(MAX_CANDIDATE_IPS_PER_DEVICE)
             .ifEmpty { listOf(hostAddress) }
 
         return Device(
@@ -369,6 +375,70 @@ class MdnsDiscoveryManager(
     }
 
     companion object {
+        const val RESOLVE_QUEUE_CAPACITY = 64
+        const val MAX_CANDIDATE_IPS_PER_DEVICE = 4
+
+        /**
+         * Filters mDNS-advertised addresses to local-LAN-only candidates (F8):
+         * rejects loopback, unspecified, multicast, broadcast, bare unscoped IPv6 link-local,
+         * public routable IPv4, and off-link public IPv6.
+         */
+        fun isAllowedDiscoveryAddress(addr: InetAddress): Boolean {
+            if (addr.isLoopbackAddress || addr.isAnyLocalAddress || addr.isMulticastAddress) {
+                return false
+            }
+            if (addr is Inet4Address) {
+                val b = addr.address
+                val o0 = b[0].toInt() and 0xFF
+                val o1 = b[1].toInt() and 0xFF
+                val o2 = b[2].toInt() and 0xFF
+                val o3 = b[3].toInt() and 0xFF
+                if (o0 == 255 && o1 == 255 && o2 == 255 && o3 == 255) return false
+                // Allow RFC 1918 private, CGNAT (100.64.0.0/10 e.g. Tailscale), and link-local (169.254.0.0/16)
+                val isPrivate = o0 == 10 ||
+                    (o0 == 172 && o1 in 16..31) ||
+                    (o0 == 192 && o1 == 168)
+                val isCgnat = o0 == 100 && o1 in 64..127
+                val isLinkLocal = o0 == 169 && o1 == 254
+                return isPrivate || isCgnat || isLinkLocal
+            }
+            if (addr is Inet6Address) {
+                val raw = addr.address
+                val b0 = raw[0].toInt() and 0xFF
+                // ULA fc00::/7
+                if ((b0 and 0xFE) == 0xFC) return true
+                // Link-local fe80::/10 requires an explicit scope ID / interface
+                if (addr.isLinkLocalAddress) {
+                    return addr.scopeId != 0 || addr.scopedInterface != null
+                }
+                // Allow global IPv6 only when sharing a local interface /64 prefix
+                val localPrefixes = localIpv6Prefixes64()
+                return localPrefixes.any { prefix ->
+                    (0 until 8).all { idx -> prefix[idx] == raw[idx] }
+                }
+            }
+            return false
+        }
+
+        private fun localIpv6Prefixes64(): List<ByteArray> {
+            val prefixes = mutableListOf<ByteArray>()
+            runCatching {
+                val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+                while (ifaces.hasMoreElements()) {
+                    val netIf = ifaces.nextElement()
+                    if (!netIf.isUp || netIf.isLoopback) continue
+                    val addrs = netIf.inetAddresses
+                    while (addrs.hasMoreElements()) {
+                        val a = addrs.nextElement()
+                        if (a is Inet6Address && !a.isLoopbackAddress && !a.isLinkLocalAddress && !a.isAnyLocalAddress) {
+                            prefixes.add(a.address.copyOfRange(0, 8))
+                        }
+                    }
+                }
+            }
+            return prefixes
+        }
+
         /**
          * Selects the best reachable peer address from mDNS candidates (V1-13):
          * 1. Non-loopback, non-link-local IPv4

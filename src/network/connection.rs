@@ -14,7 +14,7 @@ use crate::network::protocol::{
 };
 use crate::network::protocol_v2::{ALPN_V2, PREFERRED_CHUNK_BYTES};
 use crate::network::receiver::{
-    handle_incoming_transfer_with_policy, IncomingOfferPayload,
+    handle_incoming_transfer_with_policy_and_limits, IncomingOfferPayload,
 };
 use crate::network::resume::ResumeStore;
 use crate::network::tls::{
@@ -249,12 +249,13 @@ pub fn spawn_dual_protocol_listener(
                             }
                         } else {
                             let current_pol = pol_rx.borrow().clone();
-                            dispatch_incoming_tls_stream_with_policy(
+                            dispatch_incoming_tls_stream_with_policy_and_limits(
                                 tls_stream,
                                 peer_addr,
                                 authenticated_peer_fp,
                                 &local_identity,
                                 Some(current_pol),
+                                Some(lim),
                                 legacy_registry,
                                 c_tx,
                                 t_tx,
@@ -373,11 +374,42 @@ pub async fn dispatch_incoming_tls_stream_with_peer_fp<S>(
 /// rejection, and graceful TLS shutdown.
 #[allow(clippy::too_many_arguments)]
 pub async fn dispatch_incoming_tls_stream_with_policy<S>(
+    stream: S,
+    peer_addr: SocketAddr,
+    authenticated_peer_fp: Option<String>,
+    local: &LocalIdentity,
+    policy: Option<Arc<ReceivePolicy>>,
+    cancel_registry: CancelRegistry,
+    conn_event_tx: mpsc::UnboundedSender<ConnectionEvent>,
+    transfer_event_tx: mpsc::UnboundedSender<TransferEvent>,
+    repaint_ctx: Option<egui::Context>,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    dispatch_incoming_tls_stream_with_policy_and_limits(
+        stream,
+        peer_addr,
+        authenticated_peer_fp,
+        local,
+        policy,
+        None,
+        cancel_registry,
+        conn_event_tx,
+        transfer_event_tx,
+        repaint_ctx,
+    )
+    .await;
+}
+
+/// Legacy v1 stream dispatcher enforcing shared `ConnectionLimits` (F6).
+#[allow(clippy::too_many_arguments)]
+pub async fn dispatch_incoming_tls_stream_with_policy_and_limits<S>(
     mut stream: S,
     peer_addr: SocketAddr,
     authenticated_peer_fp: Option<String>,
     local: &LocalIdentity,
     policy: Option<Arc<ReceivePolicy>>,
+    limits: Option<ConnectionLimits>,
     cancel_registry: CancelRegistry,
     conn_event_tx: mpsc::UnboundedSender<ConnectionEvent>,
     transfer_event_tx: mpsc::UnboundedSender<TransferEvent>,
@@ -493,12 +525,13 @@ pub async fn dispatch_incoming_tls_stream_with_policy<S>(
                 files,
             };
 
-            handle_incoming_transfer_with_policy(
+            handle_incoming_transfer_with_policy_and_limits(
                 stream,
                 offer,
                 local.receive_folder.clone(),
                 local.receive_ready,
                 policy,
+                limits,
                 cancel_rx,
                 transfer_event_tx,
                 repaint_ctx,
@@ -520,8 +553,10 @@ pub async fn dispatch_incoming_tls_stream_with_policy<S>(
     }
 }
 
-/// Menangani handshake `Hello` -> `HelloAck` pada stream yang sudah terenkripsi TLS (juga dipakai pengujian).
-pub async fn handle_incoming_handshake<S>(
+/// Menangani handshake `Hello` -> `HelloAck` pada stream yang sudah terenkripsi TLS (test-only helper).
+/// Tidak pernah mengisi `cert_fingerprint` dari klaim JSON yang tidak terautentikasi (F15 / R10).
+#[cfg(test)]
+async fn handle_incoming_handshake<S>(
     mut stream: S,
     peer_addr: SocketAddr,
     local: &LocalIdentity,
@@ -548,7 +583,6 @@ where
         device_type,
         protocol_version,
         listen_port,
-        cert_fingerprint,
         ..
     } = msg
     else {
@@ -569,7 +603,7 @@ where
         device_type,
         protocol_version,
         listen_port,
-        cert_fingerprint,
+        None,
     )
     .await
 }
@@ -814,5 +848,52 @@ fn format_bind_error(port: u16, err: &std::io::Error) -> String {
             "Permission denied when opening port {port}. Try a port between 1024 and 65535."
         ),
         _ => format!("Failed to listen on port {port}: {err}"),
+    }
+}
+
+#[cfg(test)]
+mod r10_handshake_tests {
+    use super::*;
+    use crate::models::device::DeviceType;
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::path::PathBuf;
+
+    #[tokio::test]
+    async fn r10_handle_incoming_handshake_private_and_never_trusts_json_fingerprint() {
+        let (mut client, server) = tokio::io::duplex(8192);
+        let local = LocalIdentity {
+            device_id: "srv-r10-hs".to_string(),
+            device_name: "LocalSrv".to_string(),
+            device_type: DeviceType::Windows,
+            listen_port: 53317,
+            cert_fingerprint: "C".repeat(64),
+            receive_folder: PathBuf::from("."),
+            receive_ready: true,
+        };
+        let peer_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 55555);
+
+        let srv_task = tokio::spawn(async move {
+            handle_incoming_handshake(server, peer_addr, &local).await
+        });
+
+        let spoofed_hello = ProtocolMessage::Hello {
+            device_id: "spoof-1".to_string(),
+            device_name: "SpoofPeer".to_string(),
+            device_type: DeviceType::Android,
+            protocol_version: "1.0".to_string(),
+            listen_port: 53317,
+            cert_fingerprint: Some("D".repeat(64)),
+            capabilities: vec![],
+        };
+        write_frame(&mut client, &spoofed_hello).await.unwrap();
+        let device = srv_task
+            .await
+            .unwrap()
+            .expect("handshake succeeds")
+            .expect("peer device");
+        assert_eq!(
+            device.cert_fingerprint, None,
+            "handle_incoming_handshake must NEVER populate cert_fingerprint from untrusted JSON"
+        );
     }
 }

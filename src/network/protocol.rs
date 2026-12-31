@@ -12,7 +12,9 @@
 
 use crate::config::{AppConfig, PROTOCOL_VERSION};
 use crate::models::device::DeviceType;
-use crate::storage::file_manager::{validate_file_name, validate_relative_path};
+use crate::storage::file_manager::{
+    is_spoofing_unicode_char, validate_file_name, validate_relative_path,
+};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -33,6 +35,9 @@ pub const CHUNK_SIZE: usize = 64 * 1024;
 
 /// Batas jumlah maksimum file dalam satu permintaan transfer agar metadata tetap terkendali.
 pub const MAX_FILES_PER_OFFER: usize = 500;
+
+/// Batas wajar ukuran satu file (1 PiB) untuk mencegah integer overflow lintas platform (u64/i64).
+pub const MAX_FILE_SIZE_BYTES: u64 = 1u64 << 50;
 
 /// Panjang maksimum untuk field identitas seperti `device_id` dan `device_name`.
 pub const MAX_IDENTITY_FIELD_LEN: usize = 64;
@@ -189,25 +194,32 @@ impl From<serde_json::Error> for ProtocolError {
     }
 }
 
-/// Membersihkan dan memvalidasi nama perangkat dari peer (menolak karakter kontrol / kosong).
+/// Memvalidasi nama perangkat dari peer (menolak kosong, kontrol, BiDi override, dan zero-width — F14).
 pub fn sanitize_device_name(raw: &str) -> Result<String, ProtocolError> {
-    let cleaned: String = raw.trim().chars().filter(|c| !c.is_control()).collect();
-
-    if cleaned.is_empty() {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
         return Err(ProtocolError::InvalidField {
             field: "device_name",
             detail: "must not be empty".to_string(),
         });
     }
-
-    if cleaned.chars().count() > MAX_IDENTITY_FIELD_LEN {
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || c == '\0' || is_spoofing_unicode_char(c))
+    {
+        return Err(ProtocolError::InvalidField {
+            field: "device_name",
+            detail: "contains control, BiDi override, or zero-width characters".to_string(),
+        });
+    }
+    if trimmed.chars().count() > MAX_IDENTITY_FIELD_LEN {
         return Err(ProtocolError::InvalidField {
             field: "device_name",
             detail: format!("exceeds {MAX_IDENTITY_FIELD_LEN} characters"),
         });
     }
 
-    Ok(cleaned)
+    Ok(trimmed.to_string())
 }
 
 /// Memvalidasi ID unik (device_id / transfer_id) agar hanya berisi ASCII aman.
@@ -317,10 +329,26 @@ pub fn validate_message(msg: &ProtocolMessage) -> Result<(), ProtocolError> {
                     detail: format!("file count must be 1..={MAX_FILES_PER_OFFER}"),
                 });
             }
+            let mut total_bytes: u64 = 0;
             for file in files {
                 validate_file_name(&file.name).map_err(|e| ProtocolError::InvalidField {
                     field: "files.name",
                     detail: e.to_string(),
+                })?;
+                if file.size_bytes > MAX_FILE_SIZE_BYTES {
+                    return Err(ProtocolError::InvalidField {
+                        field: "files.size_bytes",
+                        detail: format!(
+                            "file '{}' size {} exceeds maximum allowed ({MAX_FILE_SIZE_BYTES} bytes)",
+                            file.name, file.size_bytes
+                        ),
+                    });
+                }
+                total_bytes = total_bytes.checked_add(file.size_bytes).ok_or_else(|| {
+                    ProtocolError::InvalidField {
+                        field: "files.size_bytes",
+                        detail: "total transfer size overflows 64-bit integer".to_string(),
+                    }
                 })?;
                 if let Some(rel) = file.relative_path.as_deref() {
                     let clean = validate_relative_path(rel).map_err(|e| {
@@ -338,6 +366,7 @@ pub fn validate_message(msg: &ProtocolMessage) -> Result<(), ProtocolError> {
                     }
                 }
             }
+            let _ = total_bytes;
             Ok(())
         }
         ProtocolMessage::TransferDecision { transfer_id, .. }
@@ -350,6 +379,7 @@ pub fn validate_message(msg: &ProtocolMessage) -> Result<(), ProtocolError> {
         ProtocolMessage::FileStart {
             transfer_id,
             file_name,
+            size_bytes,
             ..
         } => {
             validate_device_id(transfer_id)?;
@@ -357,6 +387,12 @@ pub fn validate_message(msg: &ProtocolMessage) -> Result<(), ProtocolError> {
                 field: "file_name",
                 detail: e.to_string(),
             })?;
+            if *size_bytes > MAX_FILE_SIZE_BYTES {
+                return Err(ProtocolError::InvalidField {
+                    field: "size_bytes",
+                    detail: format!("file size exceeds maximum allowed ({MAX_FILE_SIZE_BYTES} bytes)"),
+                });
+            }
             Ok(())
         }
         ProtocolMessage::FileDone {

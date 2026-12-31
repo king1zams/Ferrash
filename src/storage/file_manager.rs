@@ -71,9 +71,22 @@ impl std::error::Error for FileSecurityError {}
 
 /// Daftar nama file terlarang pada Windows (case-insensitive, dengan atau tanpa ekstensi).
 const WINDOWS_RESERVED_NAMES: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-    "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4",
+    "COM5", "COM6", "COM7", "COM8", "COM9", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5",
+    "LPT6", "LPT7", "LPT8", "LPT9",
 ];
+
+/// Batas wajar panjang total relative_path untuk mencegah DoS manifest (precheck MAX_PATH/PATH_MAX
+/// yang sebenarnya dilakukan terhadap panjang path absolut tujuan per platform pada `validate_manifest_paths_and_collisions` — R8).
+pub const MAX_RELATIVE_PATH_CHARS: usize = 1024;
+/// Batas byte UTF-8 per komponen path agar aman pada NTFS, ext4, dan F2FS (`NAME_MAX = 255`).
+pub const MAX_PATH_COMPONENT_BYTES: usize = 255;
+#[cfg(windows)]
+const MAX_WINDOWS_ABS_PATH_UTF16: usize = 258;
+#[cfg(windows)]
+const FERRASH_TEMP_PART_NAME_LEN: usize = 49; // ".ferrash-" (9) + UUID (36) + ".part" (5) = 50 -> reserve 49+1
+#[cfg(not(windows))]
+const MAX_UNIX_ABS_PATH_BYTES: usize = 4000;
 
 /// Karakter yang dilarang pada nama file Windows.
 const FORBIDDEN_CHARS: &[char] = &['<', '>', ':', '"', '/', '\\', '|', '?', '*'];
@@ -87,15 +100,19 @@ pub fn validate_file_name(raw: &str) -> Result<String, FileSecurityError> {
         ));
     }
 
-    if raw.chars().count() > MAX_FILE_NAME_CHARS {
+    if raw.chars().count() > MAX_FILE_NAME_CHARS || raw.len() > MAX_PATH_COMPONENT_BYTES {
         return Err(FileSecurityError::InvalidFileName(format!(
-            "file name exceeds {MAX_FILE_NAME_CHARS} characters"
+            "file name exceeds {MAX_FILE_NAME_CHARS} characters or {MAX_PATH_COMPONENT_BYTES} UTF-8 bytes"
         )));
     }
 
-    if raw.chars().any(|c| c.is_control() || c == '\0' || is_spoofing_unicode_char(c)) {
+    if raw
+        .chars()
+        .any(|c| c.is_control() || c == '\0' || is_spoofing_unicode_char(c) || is_disallowed_whitespace(c))
+    {
         return Err(FileSecurityError::InvalidFileName(
-            "file name contains control, BiDi override, or zero-width characters".to_string(),
+            "file name contains control, NBSP/special whitespace, BiDi override, or zero-width characters"
+                .to_string(),
         ));
     }
 
@@ -109,6 +126,13 @@ pub fn validate_file_name(raw: &str) -> Result<String, FileSecurityError> {
         return Err(FileSecurityError::PathTraversalBlocked(
             "relative traversal sequence '..' is not allowed".to_string(),
         ));
+    }
+
+    // Tolak pola nama file temp internal Ferrash agar manifest tidak pernah bisa bertabrakan dengan `.part`.
+    if is_reserved_ferrash_temp_name(raw) {
+        return Err(FileSecurityError::InvalidFileName(format!(
+            "'{raw}' matches reserved Ferrash temporary file pattern"
+        )));
     }
 
     // Windows menolak nama file yang diakhiri spasi atau titik.
@@ -151,6 +175,12 @@ pub fn validate_relative_path(raw: &str) -> Result<PathBuf, FileSecurityError> {
         ));
     }
 
+    if raw.chars().count() > MAX_RELATIVE_PATH_CHARS {
+        return Err(FileSecurityError::InvalidFileName(format!(
+            "relative path exceeds maximum length of {MAX_RELATIVE_PATH_CHARS} characters"
+        )));
+    }
+
     if raw.contains('\\') || raw.starts_with('/') {
         return Err(FileSecurityError::PathTraversalBlocked(
             "relative path must use '/' and cannot be absolute".to_string(),
@@ -185,6 +215,216 @@ pub fn is_spoofing_unicode_char(c: char) -> bool {
             | 0x061C
             | 0xFEFF
     )
+}
+
+/// Rejects NBSP (`U+00A0`) and other non-ASCII whitespace lookalikes used for filename spoofing (F12).
+pub fn is_disallowed_whitespace(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x00A0 | 0x1680 | 0x2000..=0x200A | 0x202F | 0x205F | 0x3000
+    )
+}
+
+/// Canonicalizes a relative destination path for cross-platform duplicate/collision detection (R8):
+/// applies full Unicode NFC normalization (`icu_normalizer::ComposingNormalizer`) across all scripts
+/// (Latin, Greek, Cyrillic, Vietnamese, Hangul, etc.) followed by Unicode case folding.
+pub fn normalize_collision_key(rel_path: &str) -> String {
+    let normalizer = icu_normalizer::ComposingNormalizer::new_nfc();
+    normalizer.normalize(rel_path).to_lowercase()
+}
+
+/// Validates an entire transfer manifest BEFORE approval (F12 / R8):
+/// - Rejects case-insensitive & full Unicode NFC/NFD duplicate destination paths within the same batch
+/// - Rejects file-vs-directory path collisions (`"a"` and `"a/b.txt"`)
+/// - Enforces platform-aware absolute destination path length pre-check (Windows `MAX_PATH` UTF-16
+///   including `.ferrash-<uuid>.part` staging path; Unix `PATH_MAX` bytes) rather than a blind 240-char cap
+/// - Rejects destinations colliding with an existing directory on disk (or file blocking a subdir)
+pub fn validate_manifest_paths_and_collisions(
+    save_dir: &Path,
+    entries: &[(String, Option<String>)],
+) -> Result<(), FileSecurityError> {
+    use std::collections::HashSet;
+
+    let mut seen_files: HashSet<String> = HashSet::with_capacity(entries.len());
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    #[cfg(windows)]
+    let save_dir_utf16 = save_dir.to_string_lossy().encode_utf16().count();
+    #[cfg(not(windows))]
+    let save_dir_bytes = save_dir.as_os_str().as_encoded_bytes().len();
+
+    // First pass: validate syntax, platform absolute length, duplicates, and collect directory prefixes.
+    let mut normalized_paths: Vec<(String, String)> = Vec::with_capacity(entries.len());
+    for (name, rel_opt) in entries {
+        validate_file_name(name)?;
+        let effective_rel = match rel_opt.as_deref() {
+            Some(rel) => {
+                let clean = validate_relative_path(rel)?;
+                let leaf = clean.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if leaf != name {
+                    return Err(FileSecurityError::InvalidFileName(format!(
+                        "relative_path leaf '{leaf}' does not match file name '{name}'"
+                    )));
+                }
+                rel.to_string()
+            }
+            None => name.clone(),
+        };
+
+        if effective_rel.chars().count() > MAX_RELATIVE_PATH_CHARS {
+            return Err(FileSecurityError::InvalidFileName(format!(
+                "relative path '{effective_rel}' exceeds maximum length ({MAX_RELATIVE_PATH_CHARS} chars)"
+            )));
+        }
+        #[cfg(windows)]
+        {
+            // Check BOTH final absolute destination path and `.ferrash-<uuid>.part` staging path
+            // against Win32 MAX_PATH (258 usable UTF-16 code units) so legitimate deep folders that
+            // fit on this machine are accepted while paths that would fail mid-transfer are rejected pre-approval (R8).
+            let rel_utf16 = effective_rel.encode_utf16().count();
+            let final_utf16 = save_dir_utf16.saturating_add(1).saturating_add(rel_utf16);
+            let parent_utf16 = match effective_rel.rsplit_once('/') {
+                Some((parent, _)) => parent.encode_utf16().count().saturating_add(1),
+                None => 0,
+            };
+            let staging_utf16 = save_dir_utf16
+                .saturating_add(1)
+                .saturating_add(parent_utf16)
+                .saturating_add(FERRASH_TEMP_PART_NAME_LEN + 1);
+            if final_utf16 > MAX_WINDOWS_ABS_PATH_UTF16 || staging_utf16 > MAX_WINDOWS_ABS_PATH_UTF16 {
+                return Err(FileSecurityError::InvalidFileName(format!(
+                    "destination path length ({}) exceeds safe Windows MAX_PATH limit ({MAX_WINDOWS_ABS_PATH_UTF16})",
+                    final_utf16.max(staging_utf16)
+                )));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let combined_bytes = save_dir_bytes.saturating_add(1).saturating_add(effective_rel.len());
+            if combined_bytes > MAX_UNIX_ABS_PATH_BYTES {
+                return Err(FileSecurityError::InvalidFileName(format!(
+                    "destination absolute path length ({combined_bytes} bytes) exceeds safe limit ({MAX_UNIX_ABS_PATH_BYTES} bytes)"
+                )));
+            }
+        }
+
+        let norm = normalize_collision_key(&effective_rel);
+        if !seen_files.insert(norm.clone()) {
+            return Err(FileSecurityError::InvalidFileName(format!(
+                "duplicate or case/Unicode-colliding destination path '{effective_rel}' in manifest"
+            )));
+        }
+
+        // Record every intermediate directory prefix for file-vs-dir collision checking.
+        let segments: Vec<&str> = effective_rel.split('/').collect();
+        if segments.len() > 1 {
+            let mut prefix = String::new();
+            for seg in &segments[..segments.len() - 1] {
+                if !prefix.is_empty() {
+                    prefix.push('/');
+                }
+                prefix.push_str(seg);
+                seen_dirs.insert(normalize_collision_key(&prefix));
+            }
+        }
+        normalized_paths.push((effective_rel, norm));
+    }
+
+    // Second pass: check file-vs-dir collisions within batch AND against existing filesystem entries.
+    for (effective_rel, norm) in &normalized_paths {
+        if seen_dirs.contains(norm) {
+            return Err(FileSecurityError::InvalidFileName(format!(
+                "file-vs-directory collision in manifest for '{effective_rel}'"
+            )));
+        }
+        // Check against existing filesystem entries inside save_dir when save_dir already exists.
+        if save_dir.exists() {
+            let mut cursor = save_dir.to_path_buf();
+            let segments: Vec<&str> = effective_rel.split('/').collect();
+            for (i, seg) in segments.iter().enumerate() {
+                cursor.push(seg);
+                if let Ok(meta) = std::fs::symlink_metadata(&cursor) {
+                    let is_last = i + 1 == segments.len();
+                    if is_last && meta.is_dir() {
+                        return Err(FileSecurityError::InvalidFileName(format!(
+                            "destination '{effective_rel}' collides with an existing directory"
+                        )));
+                    }
+                    if !is_last && !meta.is_dir() {
+                        return Err(FileSecurityError::InvalidFileName(format!(
+                            "parent path of '{effective_rel}' collides with an existing file"
+                        )));
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Removes newly created empty subdirectories in reverse order (deepest first) after a failed/cancelled transfer.
+pub fn cleanup_empty_created_dirs(created_dirs: &[PathBuf]) {
+    for dir in created_dirs.iter().rev() {
+        let _ = std::fs::remove_dir(dir);
+    }
+}
+
+/// Like `resolve_safe_subdirectory`, but also records any newly created directories into `created_dirs`
+/// so callers can cleanly remove empty directory trees if the transfer fails or is cancelled (F12).
+pub fn resolve_safe_subdirectory_tracking(
+    base_dir: &Path,
+    relative_path: &str,
+    created_dirs: &mut Vec<PathBuf>,
+) -> Result<(PathBuf, String), FileSecurityError> {
+    let rel = validate_relative_path(relative_path)?;
+    let canonical_base = ensure_receive_dir(base_dir)?;
+
+    let file_name = rel
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| FileSecurityError::InvalidFileName("missing file name".to_string()))?
+        .to_string();
+
+    let mut current = canonical_base.clone();
+    if let Some(parent_rel) = rel.parent() {
+        for comp in parent_rel.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(FileSecurityError::PathTraversalBlocked(
+                    "non-normal path component in relative_path".to_string(),
+                ));
+            };
+            current.push(seg);
+            if current.exists() {
+                if is_reparse_point_or_symlink(&current) {
+                    return Err(FileSecurityError::PathTraversalBlocked(format!(
+                        "directory '{}' is a symlink or junction outside sandbox",
+                        current.display()
+                    )));
+                }
+            } else {
+                std::fs::create_dir(&current).map_err(|e| {
+                    FileSecurityError::Io(format!(
+                        "cannot create subdirectory '{}': {e}",
+                        current.display()
+                    ))
+                })?;
+                created_dirs.push(current.clone());
+            }
+            let canonical_cur = std::fs::canonicalize(&current).map_err(|e| {
+                FileSecurityError::Io(format!("cannot canonicalize subdirectory: {e}"))
+            })?;
+            if !canonical_cur.starts_with(&canonical_base) {
+                return Err(FileSecurityError::PathTraversalBlocked(
+                    "resolved subdirectory escapes receive root".to_string(),
+                ));
+            }
+            current = canonical_cur;
+        }
+    }
+
+    Ok((current, file_name))
 }
 
 /// Validates and prepares a safe subdirectory inside `base_dir` for a validated `relative_path`,
@@ -241,22 +481,184 @@ pub fn resolve_safe_subdirectory(
     Ok((current, file_name))
 }
 
+/// Returns true if `name` matches Ferrash's internal temporary partial file pattern (`.ferrash-*.part`).
+pub fn is_reserved_ferrash_temp_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with(".ferrash-") && lower.ends_with(".part")
+}
+
 /// Checks whether the destination volume has enough free space for `required_bytes` plus safety margin.
 pub fn check_sufficient_disk_space(
     base_dir: &Path,
     required_bytes: u64,
 ) -> Result<(), FileSecurityError> {
+    check_sufficient_disk_space_with_reserved(base_dir, required_bytes, 0)
+}
+
+/// Checks whether the destination volume has enough free space accounting for `already_reserved_bytes`
+/// from concurrent active transfers plus safety margin. Rejects arithmetic overflow fail-closed.
+pub fn check_sufficient_disk_space_with_reserved(
+    base_dir: &Path,
+    required_bytes: u64,
+    already_reserved_bytes: u64,
+) -> Result<(), FileSecurityError> {
     let canonical_base = ensure_receive_dir(base_dir)?;
     let free = available_disk_space(&canonical_base).map_err(|e| {
         FileSecurityError::Io(format!("cannot query available disk space: {e}"))
     })?;
-    let needed = required_bytes.saturating_add(DISK_SPACE_SAFETY_MARGIN_BYTES);
+    let needed = required_bytes
+        .checked_add(already_reserved_bytes)
+        .and_then(|v| v.checked_add(DISK_SPACE_SAFETY_MARGIN_BYTES))
+        .ok_or_else(|| {
+            FileSecurityError::Io(
+                "insufficient storage: requested transfer size overflows capacity check"
+                    .to_string(),
+            )
+        })?;
     if free < needed {
         return Err(FileSecurityError::Io(format!(
             "insufficient storage: need {needed} bytes, available {free} bytes"
         )));
     }
     Ok(())
+}
+
+/// Re-verifies that `path`'s parent directory chain inside `save_root` contains no symlinks/junctions
+/// and canonicalizes inside `save_root`.
+pub fn verify_parent_contained_no_reparse(
+    save_root: &Path,
+    path: &Path,
+) -> Result<PathBuf, FileSecurityError> {
+    let canonical_root = ensure_receive_dir(save_root)?;
+    let Some(parent) = path.parent() else {
+        return Err(FileSecurityError::PathTraversalBlocked(
+            "target path has no parent".to_string(),
+        ));
+    };
+    if is_reparse_point_or_symlink(parent) {
+        return Err(FileSecurityError::PathTraversalBlocked(
+            "target parent directory is a symlink or reparse point".to_string(),
+        ));
+    }
+    let canonical_parent = std::fs::canonicalize(parent).map_err(|e| {
+        FileSecurityError::Io(format!("cannot canonicalize target parent directory: {e}"))
+    })?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(FileSecurityError::PathTraversalBlocked(
+            "target parent escapes allowed receive directory".to_string(),
+        ));
+    }
+    // Walk every intermediate directory component between canonical_root and canonical_parent.
+    if let Ok(rel_dirs) = canonical_parent.strip_prefix(&canonical_root) {
+        let mut cursor = canonical_root.clone();
+        for comp in rel_dirs.components() {
+            let Component::Normal(seg) = comp else {
+                return Err(FileSecurityError::PathTraversalBlocked(
+                    "non-normal path component in parent chain".to_string(),
+                ));
+            };
+            cursor.push(seg);
+            if is_reparse_point_or_symlink(&cursor) {
+                return Err(FileSecurityError::PathTraversalBlocked(format!(
+                    "intermediate directory '{}' is a symlink or junction",
+                    cursor.display()
+                )));
+            }
+        }
+    }
+    Ok(canonical_parent)
+}
+
+/// Atomically creates a brand-new partial file using `create_new(true)` (`O_EXCL`),
+/// refusing to overwrite existing files or follow symlinks/junctions.
+pub fn open_fresh_part_file(
+    save_root: &Path,
+    part_path: &Path,
+) -> Result<std::fs::File, FileSecurityError> {
+    verify_parent_contained_no_reparse(save_root, part_path)?;
+    if is_reparse_point_or_symlink(part_path) {
+        return Err(FileSecurityError::PathTraversalBlocked(
+            "partial file path is a symlink or reparse point".to_string(),
+        ));
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(part_path)
+        .map_err(|e| FileSecurityError::Io(format!("cannot create partial file: {e}")))
+}
+
+/// Safely opens an existing regular partial file for resume, refusing symlinks/junctions
+/// or paths escaping `save_root`, and seeks/truncates to `expected_offset`.
+pub fn open_resume_part_file(
+    save_root: &Path,
+    part_path: &Path,
+    expected_offset: u64,
+) -> Result<std::fs::File, FileSecurityError> {
+    use std::io::{Seek, SeekFrom};
+    verify_parent_contained_no_reparse(save_root, part_path)?;
+    if is_reparse_point_or_symlink(part_path) {
+        return Err(FileSecurityError::PathTraversalBlocked(
+            "resume partial file is a symlink or reparse point".to_string(),
+        ));
+    }
+    let meta = std::fs::symlink_metadata(part_path).map_err(|e| {
+        FileSecurityError::Io(format!("cannot inspect resume partial file: {e}"))
+    })?;
+    if !meta.file_type().is_file() {
+        return Err(FileSecurityError::PathTraversalBlocked(
+            "resume partial path is not a regular file".to_string(),
+        ));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .open(part_path)
+        .map_err(|e| FileSecurityError::Io(format!("cannot open resume partial file: {e}")))?;
+    f.seek(SeekFrom::Start(expected_offset))
+        .map_err(|e| FileSecurityError::Io(format!("cannot seek resume partial file: {e}")))?;
+    f.set_len(expected_offset)
+        .map_err(|e| FileSecurityError::Io(format!("cannot truncate resume partial file: {e}")))?;
+    Ok(f)
+}
+
+/// Re-validates containment and symlink/junction invariants on both `part_path` and `destination`
+/// immediately before performing the atomic commit (`MoveFileExW` on Windows).
+pub fn safe_commit_part_file(
+    save_root: &Path,
+    part_path: &Path,
+    destination: &Path,
+    allow_replace: bool,
+) -> Result<(), FileSecurityError> {
+    let dest_parent = verify_parent_contained_no_reparse(save_root, destination)?;
+    let part_parent = verify_parent_contained_no_reparse(save_root, part_path)?;
+    if part_parent != dest_parent {
+        return Err(FileSecurityError::PathTraversalBlocked(
+            "partial file parent does not match destination parent".to_string(),
+        ));
+    }
+    if is_reparse_point_or_symlink(part_path) {
+        return Err(FileSecurityError::PathTraversalBlocked(
+            "partial file is a symlink or reparse point".to_string(),
+        ));
+    }
+    if is_reparse_point_or_symlink(destination) {
+        return Err(FileSecurityError::PathTraversalBlocked(
+            "destination file is a symlink or reparse point".to_string(),
+        ));
+    }
+    if destination.exists() && !allow_replace {
+        let name = destination
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "target".to_string());
+        return Err(FileSecurityError::ConflictCancelled(name));
+    }
+    atomic_commit_file(part_path, destination, allow_replace).map_err(|e| {
+        FileSecurityError::Io(format!(
+            "failed to finalize received file '{}': {e}",
+            destination.display()
+        ))
+    })
 }
 
 /// Checks existing file conflicts taking optional `relative_path` into account.

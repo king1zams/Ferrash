@@ -727,49 +727,81 @@ fn der_read_tlv(input: &[u8]) -> Result<(u8, &[u8], &[u8]), String> {
     Ok((tag, &input[hdr_len..end], &input[end..]))
 }
 
+fn parse_ascii_u32(bytes: &[u8]) -> Result<u32, String> {
+    if bytes.is_empty() {
+        return Err("empty numeric field".to_string());
+    }
+    let mut val: u32 = 0;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return Err("non-ASCII digit in X.509 time".to_string());
+        }
+        val = val
+            .checked_mul(10)
+            .and_then(|v| v.checked_add((b - b'0') as u32))
+            .ok_or_else(|| "numeric overflow in X.509 time".to_string())?;
+    }
+    Ok(val)
+}
+
+fn days_in_gregorian_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let is_leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+            if is_leap { 29 } else { 28 }
+        }
+        _ => 0,
+    }
+}
+
 fn parse_x509_time_unix(tag: u8, bytes: &[u8]) -> Result<u64, String> {
-    let s = std::str::from_utf8(bytes).map_err(|_| "non-UTF8 X.509 time".to_string())?;
     let (year, month, day, hour, min, sec): (i64, u32, u32, u32, u32, u32) = match tag {
         // UTCTime: YYMMDDHHMMSSZ (RFC 5280 §4.1.2.5.1: 00..=49 -> 2000..=2049, 50..=99 -> 1950..=1999)
         0x17 => {
-            if s.len() != 13 || !s.ends_with('Z') {
-                return Err(format!("invalid UTCTime '{s}'"));
+            if bytes.len() != 13 || bytes[12] != b'Z' || !bytes[..12].iter().all(u8::is_ascii_digit)
+            {
+                return Err("invalid UTCTime encoding".to_string());
             }
-            let yy: i64 = s[0..2].parse().map_err(|_| "bad year")?;
+            let yy = parse_ascii_u32(&bytes[0..2])? as i64;
             let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
             (
                 year,
-                s[2..4].parse().map_err(|_| "bad month")?,
-                s[4..6].parse().map_err(|_| "bad day")?,
-                s[6..8].parse().map_err(|_| "bad hour")?,
-                s[8..10].parse().map_err(|_| "bad min")?,
-                s[10..12].parse().map_err(|_| "bad sec")?,
+                parse_ascii_u32(&bytes[2..4])?,
+                parse_ascii_u32(&bytes[4..6])?,
+                parse_ascii_u32(&bytes[6..8])?,
+                parse_ascii_u32(&bytes[8..10])?,
+                parse_ascii_u32(&bytes[10..12])?,
             )
         }
-        // GeneralizedTime: YYYYMMDDHHMMSSZ
+        // GeneralizedTime: YYYYMMDDHHMMSSZ (RFC 5280 §4.1.2.5.2)
         0x18 => {
-            if s.len() != 15 || !s.ends_with('Z') {
-                return Err(format!("invalid GeneralizedTime '{s}'"));
+            if bytes.len() != 15 || bytes[14] != b'Z' || !bytes[..14].iter().all(u8::is_ascii_digit)
+            {
+                return Err("invalid GeneralizedTime encoding".to_string());
             }
             (
-                s[0..4].parse().map_err(|_| "bad year")?,
-                s[4..6].parse().map_err(|_| "bad month")?,
-                s[6..8].parse().map_err(|_| "bad day")?,
-                s[8..10].parse().map_err(|_| "bad hour")?,
-                s[10..12].parse().map_err(|_| "bad min")?,
-                s[12..14].parse().map_err(|_| "bad sec")?,
+                parse_ascii_u32(&bytes[0..4])? as i64,
+                parse_ascii_u32(&bytes[4..6])?,
+                parse_ascii_u32(&bytes[6..8])?,
+                parse_ascii_u32(&bytes[8..10])?,
+                parse_ascii_u32(&bytes[10..12])?,
+                parse_ascii_u32(&bytes[12..14])?,
             )
         }
         other => return Err(format!("unexpected X.509 time tag 0x{other:02X}")),
     };
 
+    let max_day = days_in_gregorian_month(year, month);
     if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
+        || max_day == 0
+        || !(1..=max_day).contains(&day)
         || hour > 23
         || min > 59
-        || sec > 60
+        || sec > 59
     {
-        return Err(format!("out-of-range X.509 time '{s}'"));
+        return Err("out-of-range X.509 calendar date or time".to_string());
     }
 
     // Howard Hinnant's civil-to-days algorithm (exact Gregorian calendar -> Unix epoch days).
